@@ -246,6 +246,18 @@ fn render_match_lists(frame: &mut Frame<'_>, app: &App, area: Rect) {
             .block(panel(title)),
             sections[0],
         );
+    } else if live.is_empty() {
+        let message = app
+            .live_feed_message
+            .as_deref()
+            .unwrap_or("No confirmed live fixtures are available from the selected provider.");
+        frame.render_widget(
+            Paragraph::new(message)
+                .style(Style::default().fg(MUTED))
+                .wrap(Wrap { trim: true })
+                .block(panel("LIVE NOW · NOT CONFIGURED")),
+            sections[0],
+        );
     } else {
         let title = if app.live_feed_enabled {
             let checked = app
@@ -266,7 +278,29 @@ fn render_match_lists(frame: &mut Frame<'_>, app: &App, area: Rect) {
         render_fixture_group(frame, app, &title, &live, sections[0]);
     }
     if sections[1].height > 0 {
-        render_fixture_group(frame, app, "OTHER FIXTURES", &upcoming, sections[1]);
+        if upcoming.is_empty() {
+            let message = if visible.is_empty() {
+                format!(
+                    "No matches for {} match {}. Press s to change status, c to change league, or / to search.",
+                    app.current_date,
+                    filter_label(app)
+                )
+            } else {
+                format!(
+                    "No other fixtures match {} with the current filters.",
+                    app.current_date
+                )
+            };
+            frame.render_widget(
+                Paragraph::new(message)
+                    .style(Style::default().fg(MUTED))
+                    .wrap(Wrap { trim: true })
+                    .block(panel("OTHER FIXTURES")),
+                sections[1],
+            );
+        } else {
+            render_fixture_group(frame, app, "OTHER FIXTURES", &upcoming, sections[1]);
+        }
     }
 }
 
@@ -545,15 +579,27 @@ fn render_fixtures(frame: &mut Frame<'_>, app: &App, area: Rect) {
     }
     let fixtures = app.visible_fixtures();
     if fixtures.is_empty() {
-        frame.render_widget(
-            Paragraph::new(
-                app.provider_message
-                    .as_deref()
-                    .unwrap_or("No fixtures match the current filters."),
+        let message = if app.fixtures.is_empty() {
+            app.provider_message
+                .as_deref()
+                .unwrap_or("No fixtures were returned for this date.")
+                .to_owned()
+        } else {
+            format!(
+                "No matches for {} match {}. Press s to change status, c to change league, or / to search.",
+                app.current_date,
+                filter_label(app)
             )
-            .style(Style::default().fg(MUTED))
-            .block(panel(format!("FIXTURES · {}", app.current_date)))
-            .wrap(Wrap { trim: true }),
+        };
+        frame.render_widget(
+            Paragraph::new(message)
+                .style(Style::default().fg(MUTED))
+                .block(panel(format!(
+                    "FIXTURES · {} · {}",
+                    app.current_date,
+                    filter_label(app)
+                )))
+                .wrap(Wrap { trim: true }),
             area,
         );
         return;
@@ -673,20 +719,6 @@ fn wrap_text(text: &str, width: usize) -> Vec<String> {
 }
 
 fn render_match_center(frame: &mut Frame<'_>, app: &App, area: Rect) {
-    if !app.freshness.fixtures_visible() {
-        frame.render_widget(
-            Paragraph::new(
-                app.provider_message
-                    .as_deref()
-                    .unwrap_or(app.freshness.label()),
-            )
-            .alignment(Alignment::Center)
-            .style(Style::default().fg(MUTED))
-            .block(panel("MATCH CENTER")),
-            area,
-        );
-        return;
-    }
     let Some(fixture) = app.selected_fixture() else {
         frame.render_widget(
             Paragraph::new(
@@ -700,6 +732,20 @@ fn render_match_center(frame: &mut Frame<'_>, app: &App, area: Rect) {
         );
         return;
     };
+    if !app.freshness.fixtures_visible() && !app.live_feed_enabled {
+        frame.render_widget(
+            Paragraph::new(
+                app.provider_message
+                    .as_deref()
+                    .unwrap_or(app.freshness.label()),
+            )
+            .alignment(Alignment::Center)
+            .style(Style::default().fg(MUTED))
+            .block(panel("MATCH CENTER")),
+            area,
+        );
+        return;
+    }
     if area.height < 8 || area.width < 50 {
         render_match_compact(frame, fixture, app, area);
         return;
@@ -957,12 +1003,38 @@ fn render_compact(frame: &mut Frame<'_>, app: &App, area: Rect) {
         )),
     ];
     let visible = app.visible_fixtures();
-    let widths = team_name_widths(&visible);
-    for fixture in visible.into_iter().take(5) {
+    let fixtures: Vec<_> = if app.live_feed_enabled {
+        app.live_fixtures
+            .iter()
+            .chain(visible.iter().copied())
+            .collect()
+    } else {
+        visible.to_vec()
+    };
+    let widths = team_name_widths(&fixtures);
+    for fixture in fixtures.iter().take(5) {
         let selected = app
             .selected_fixture()
-            .is_some_and(|selected| selected.id == fixture.id);
+            .is_some_and(|selected| std::ptr::eq(selected, *fixture));
         lines.push(fixture_line(app, fixture, selected, widths));
+    }
+    if fixtures.is_empty() {
+        lines.push(Line::from(Span::styled(
+            format!(
+                "No fixtures match {} / {}.",
+                app.current_date,
+                filter_label(app)
+            ),
+            Style::default().fg(MUTED),
+        )));
+        if !app.live_feed_enabled
+            && let Some(message) = &app.live_feed_message
+        {
+            lines.push(Line::from(Span::styled(
+                message.clone(),
+                Style::default().fg(AMBER),
+            )));
+        }
     }
     lines.push(Line::from(Span::styled(
         "Resize wider for full view · ? help · q quit",
@@ -1056,6 +1128,9 @@ fn render_help(frame: &mut Frame<'_>, area: Rect) {
             "g Cycle commentary-language preference in match center (not a confirmed track)",
         ),
         Line::from("v Events / lineups · b Provider page · r Refresh"),
+        Line::from(
+            "No in-app video, picture/audio EQ, or upscaling; provider pages open in a browser",
+        ),
         Line::from("d Demo states · ? Help · q Quit"),
         Line::from("Mouse wheel Select · click Open selected match"),
         Line::from(""),
@@ -1238,6 +1313,36 @@ fn centered_rect(percent_x: u16, percent_y: u16, area: Rect) -> Rect {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ratatui::{Terminal, backend::TestBackend};
+
+    fn render_text(app: &App) -> String {
+        let mut terminal = Terminal::new(TestBackend::new(120, 40)).expect("test terminal");
+        terminal
+            .draw(|frame| render(frame, app))
+            .expect("render UI");
+        terminal
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|cell| cell.symbol())
+            .collect()
+    }
+
+    #[test]
+    fn empty_matchday_panels_explain_filters_and_live_feed_setup() {
+        let mut app = App::default();
+        app.fixtures.iter_mut().for_each(|fixture| {
+            fixture.status = MatchStatus::Scheduled;
+        });
+        app.freshness = DataFreshness::Fresh;
+        app.match_filter = crate::app::MatchFilter::Finished;
+
+        let text = render_text(&app);
+        assert!(text.contains("Finished"));
+        assert!(text.contains("Press s"));
+        assert!(text.contains("Set API_FOOTBALL_KEY"));
+    }
 
     #[test]
     fn fixture_rows_show_full_team_names() {

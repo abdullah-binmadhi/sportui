@@ -163,6 +163,8 @@ Only HTTP(S) pages without embedded credentials are accepted. Do not put
 secrets in URLs. Configuration errors and diagnostics hide URL values. SportUI
 does not verify broadcast rights, supply video, scrape pages, extract streams,
 bypass DRM, or start a player.
+There are no in-app picture EQ, audio EQ, or upscaling controls or popups:
+configured pages open in the browser, and mpv is only checked by diagnostics.
 
 ## Matchday preferences
 

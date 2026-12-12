@@ -1005,6 +1005,7 @@ fn next_filter(values: Vec<u32>, current: Option<u32>) -> Option<u32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ratatui::{Terminal, backend::TestBackend};
 
     #[test]
     fn live_feed_success_is_independent_and_stale_results_are_not_live() {
@@ -1084,6 +1085,33 @@ mod tests {
         let (preferences, _receiver) = mpsc::channel(1);
         app.toggle_reminder(&preferences);
         assert_eq!(app.preferences.reminders, vec![987]);
+    }
+
+    #[test]
+    fn global_live_match_center_works_when_schedule_provider_has_no_fixtures() {
+        let mut app = App::default();
+        let fixture = mock::fixtures()[0].clone();
+        app.fixtures.clear();
+        app.freshness = DataFreshness::Empty;
+        app.live_feed_enabled = true;
+        app.live_fixtures = vec![fixture.clone()];
+        app.live_feed_selected = true;
+        app.screen = Screen::MatchCenter;
+
+        let mut terminal = Terminal::new(TestBackend::new(120, 40)).expect("test terminal");
+        terminal
+            .draw(|frame| app.draw(frame))
+            .expect("render live match center");
+        let text: String = terminal
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|cell| cell.symbol())
+            .collect();
+
+        assert!(text.contains(&fixture.home.name));
+        assert!(text.contains("MATCH STATISTICS"));
     }
 
     #[test]
