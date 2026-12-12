@@ -1,10 +1,11 @@
 # SportUI Updates and Quality-of-Life Plan
 
-**Status:** phases 1–6 are implemented. The first rolling matrix succeeded and
-its published artifact checksums verified. Phase 7 now includes native
-executable and post-publish installer smoke jobs plus a release operations
-guide. The rolling-to-rolling in-app update flow still needs platform checks
-before a stable tag. The required `Rust quality` check is active on `main`.
+**Status:** phases 1–6 are implemented. The first rolling matrix, checksums,
+and post-publish installer smoke tests passed on Linux x86_64, macOS Apple
+Silicon, and Windows x86_64. Phase 7 includes native executable validation and
+a release operations guide. The rolling-to-rolling in-app update flow still
+needs platform checks before a stable tag. The required `Rust quality` check
+is active on `main`.
 
 ## Goal
 
@@ -339,10 +340,11 @@ report.
 - **Implemented:** `x` skips the offered version for its channel without
   disabling checks; update mode Off disables startup checks. No usage
   telemetry is sent.
-- **Validation pending:** verify the new post-publish installer matrix and
-  rolling-to-rolling in-app update behavior on every supported target. The
-  first rolling release is published; do not tag a stable release until
-  install/update checks pass.
+- **Verified:** the first rolling workflow succeeded, native installer smoke
+  jobs passed on all three supported targets, and all published asset
+  checksums matched `SHA256SUMS.txt`.
+- **Validation pending:** test the rolling-to-rolling in-app update behavior
+  on every supported target. Do not tag a stable release until this passes.
 - **Exit:** published binaries install and update from the previous release
   on every supported platform, and release notes accurately describe the
   shipped behavior.
