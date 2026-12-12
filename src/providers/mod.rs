@@ -9,6 +9,7 @@ pub mod api_football;
 pub mod football_data;
 pub mod openliga_db;
 pub mod stream;
+pub mod viewing;
 
 pub const FOOTBALL_DATA_CACHE_KEY: &str = "football-data.org";
 

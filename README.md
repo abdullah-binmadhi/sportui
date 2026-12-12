@@ -3,10 +3,14 @@
 A keyboard-first football matchday TUI. SportUI automatically uses
 football-data.org v4 when its token is configured; otherwise it uses
 OpenLigaDB's community Bundesliga data. Select demo fixtures explicitly with
-`SPORTUI_DATA_PROVIDER=demo`. No broadcaster is connected.
+`SPORTUI_DATA_PROVIDER=demo`. The match center includes official provider-page
+links, but no match-specific broadcast availability or direct video playback
+is confirmed.
 
 The investigation and phased plan for all-league live-match detection is in
 [`LIVE_MATCH_DETECTION_PLAN.md`](LIVE_MATCH_DETECTION_PLAN.md).
+The focused plan for official viewing sources and authorized MPV controls is
+[`OFFICIAL_PROVIDERS_AND_PLAYBACK_PLAN.md`](OFFICIAL_PROVIDERS_AND_PLAYBACK_PLAN.md).
 
 ## Install and run
 
@@ -222,10 +226,10 @@ Use `SPORTUI_DATA_PROVIDER=demo` if you want the illustrative fixtures instead.
 
 SportUI caches normalized fixtures separately by provider, selected league,
 season, and date; provider-ID-based preferences are isolated by configured
-provider. Data is stored in the operating system's per-user application data
-directory. Network failures retain the last
-successful snapshot for that source and mark it as cached rather than fresh.
-Providers are never silently merged.
+provider, while the selected viewing region is shared. Data is stored in the
+operating system's per-user application data directory. Network failures
+retain the last successful snapshot for that source and mark it as cached
+rather than fresh. Providers are never silently merged.
 
 ## Optional broadcaster handoff
 
@@ -237,12 +241,17 @@ export SPORTUI_STREAM_URL_12345='https://official-broadcaster.example/match'
 ```
 
 In the match center, press `b` to open that configured page in your system
-browser. Without a configured link, SportUI stays in score-only mode and says
-that no viewing provider is configured. Press `g` in the match center to cycle
-an optional Arabic, English, or Spanish commentary preference; this is only a
-preference, not evidence that a track exists. When a provider page is opened,
-commentary selection remains in that provider's player. SportUI currently has
-no media-availability or commentary-track metadata integration.
+browser, or `w` to open the curated official provider-page picker. The picker
+currently links to UEFA.tv and OneFootball's official homepage; enter a
+two-letter region code with `r` if desired. The pages are not match-specific,
+and their event availability, territory rights, access terms, and competition
+coverage are explicitly unverified. This catalog requires no SportUI
+developer API key; the provider may still require an account or payment.
+Press `g` in the match center to cycle an optional Arabic, English, or Spanish
+commentary preference; this is only a preference, not evidence that a track
+exists. When a provider page is opened, commentary selection remains in that
+provider's player. SportUI currently has no media-availability or
+commentary-track metadata integration.
 Only HTTP(S) pages without embedded credentials are accepted. Do not put
 secrets in URLs. Configuration errors and diagnostics hide URL values. SportUI
 does not verify broadcast rights, supply video, scrape pages, extract streams,
