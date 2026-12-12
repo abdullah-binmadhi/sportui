@@ -1,0 +1,131 @@
+# SportUI
+
+A keyboard-first football matchday TUI. Live scores use the football-data.org
+v4 API when configured; without a token, SportUI starts with clearly marked
+illustrative mock fixtures. No broadcaster is connected.
+
+## Install and run
+
+Install a Rust stable toolchain with Cargo, then build from this workspace:
+
+```sh
+cargo build --release
+./target/release/sportui
+```
+
+On Windows, run `target\release\sportui.exe`. A terminal with keyboard input
+support is required. Native installers and prebuilt releases are not provided
+yet.
+
+Run setup diagnostics before first use:
+
+```sh
+cargo run -- --diagnose
+# or, after building:
+./target/release/sportui --diagnose
+```
+
+Diagnostics check provider configuration/connectivity, configured page URL
+syntax, the platform browser launcher, and whether `mpv` is on `PATH`. With a
+token configured, the provider check makes one authenticated request for
+today's matches and may count against the account quota. Without a token, it
+makes an unauthenticated connectivity check. `mpv` is optional and its
+availability is diagnostic only; SportUI does not invoke it or play video.
+
+## Live data configuration
+
+Create your own football-data.org token, review the current plan, coverage,
+quota, attribution, caching, and usage terms, then set it in the environment:
+
+```sh
+export FOOTBALL_DATA_TOKEN='your-token'
+cargo run
+```
+
+PowerShell:
+
+```powershell
+$env:FOOTBALL_DATA_TOKEN = 'your-token'
+cargo run
+```
+
+The token is read from the process environment only; it is not written to the
+SQLite cache or printed by diagnostics. Do not paste it into issue reports,
+screenshots, shell history, or source control. Use your operating system's
+secret/environment management for persistent configuration. SportUI identifies
+football-data.org as the data source in the UI. No permission to redistribute
+provider data is implied; verify the terms for your own plan and use.
+
+SportUI queries the selected UTC date, polls at a conservative one-minute
+interval, and caches normalized fixtures in the operating system's per-user
+application data directory. Network failures retain the last successful
+snapshot and mark it as cached rather than fresh.
+
+## Optional broadcaster handoff
+
+SportUI does not provide video or verify broadcast rights. If you have an authorized official match page, configure its URL using the
+football-data.org fixture ID:
+
+```sh
+export SPORTUI_STREAM_URL_12345='https://official-broadcaster.example/match'
+```
+
+In the match center, press `b` to open that configured page in your system
+browser. Without a configured link, SportUI reports that video is unavailable.
+Only HTTP(S) pages without embedded credentials are accepted. Do not put
+secrets in URLs. Configuration errors and diagnostics hide URL values. SportUI
+does not verify broadcast rights, supply video, scrape pages, extract streams,
+bypass DRM, or start a player.
+
+## Matchday preferences
+
+Followed teams, competitions, kickoff reminders, timezone, and live/followed-only
+filters are stored in the per-user SQLite database. Search and fixture browsing
+are available across the currently selected date. Reminders alert inside
+SportUI at kickoff while that fixture date is loaded.
+
+## Controls
+
+- `↑` / `↓` or `j` / `k`: select a match
+- `Enter`: open the match center; `Esc`: return
+- `h` / `1`: Home; `f` / `2`: Fixtures
+- `c` / `t`: cycle competition / team filters
+- `[` / `]`: previous / next UTC date
+- `/`: search teams and competitions; Enter applies, Esc cancels
+- `y` / `Y`: follow or unfollow the selected home / away team
+- `C`: follow or unfollow the selected competition
+- `o`: toggle followed-only fixtures; `l`: toggle live-only fixtures
+- `z`: toggle local / UTC kickoff times
+- `m`: set or remove a reminder for a scheduled match
+- `v`: switch between match events and lineups
+- `b`: open the configured official provider page in the system browser
+- `d`: cycle through demo freshness/error states (mock mode only)
+- `r`: refresh the selected date
+- `?`: help; `q`: quit
+- Mouse wheel selects a match; left click opens the selected match
+
+## Troubleshooting and platform notes
+
+- **Demo fixtures appear:** set `FOOTBALL_DATA_TOKEN`, then run
+  `cargo run -- --diagnose`. Demo fixtures are illustrative, not live data.
+- **Token rejected / HTTP 401 or 403:** verify the token and that its current
+  provider plan allows the requested endpoint and date.
+- **Rate limited / HTTP 429:** wait for the provider quota window to reset;
+  diagnostics and refreshes can use API quota.
+- **Network request failed:** check internet access, DNS, proxy/firewall rules,
+  and system TLS certificates. Existing cached fixtures remain marked as
+  cached.
+- **Browser handoff fails:** install the platform launcher (`xdg-open` on
+  Linux, `open` on macOS, or `rundll32.exe` on Windows) and verify it is on
+  `PATH`. A launcher being present does not guarantee a browser is configured.
+- **mpv is absent:** no action is required. It is not used by SportUI.
+
+The browser handoff is implemented for Linux, macOS, and Windows. Other
+platforms may run the score UI where Rust/Crossterm supports them, but the
+browser handoff is unsupported there. This is a source-build project today;
+platform installers, self-update, and an authorized video playback path are
+not implemented.
+
+Match events, lineups, and statistics are displayed when the selected provider
+plan supplies them. The app remains useful without video; streams require a
+separate authorized integration.
