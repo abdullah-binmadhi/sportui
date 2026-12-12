@@ -1,10 +1,10 @@
 # SportUI Updates and Quality-of-Life Plan
 
-**Status:** phases 1–6 are implemented. Phase 7's native executable smoke
-checks and release operations guide are in place; the first hosted matrix run
-and installer/update checks remain pending. No prior public release exists, so
-an upgrade-from-previous-release test is not yet possible. The required-check
-branch rule must be enabled after CI lands on the default branch.
+**Status:** phases 1–6 are implemented. The first rolling matrix succeeded and
+its published artifact checksums verified. Phase 7 now includes native
+executable and post-publish installer smoke jobs plus a release operations
+guide. The rolling-to-rolling in-app update flow still needs platform checks
+before a stable tag. The required `Rust quality` check is active on `main`.
 
 ## Goal
 
@@ -333,15 +333,16 @@ report.
 
 - **Implemented:** each native release runner starts the built executable and
   checks its version, target, channel, commit, and build-date metadata before
-  the artifact is uploaded. `RELEASE_OPERATIONS.md` documents checksum checks,
+  upload. A post-publish native matrix runs each installer and verifies the
+  checksum and installed binary metadata. `RELEASE_OPERATIONS.md` documents
   staged rollout, stable-tag rules, rollback/retraction, and recovery.
 - **Implemented:** `x` skips the offered version for its channel without
   disabling checks; update mode Off disables startup checks. No usage
   telemetry is sent.
-- **Validation pending:** push the workflow and verify the hosted matrix plus
-  install/update behavior on all supported targets. There is no previous
-  public release to upgrade from yet; do not tag a stable release until
-  rolling install/update checks pass.
+- **Validation pending:** verify the new post-publish installer matrix and
+  rolling-to-rolling in-app update behavior on every supported target. The
+  first rolling release is published; do not tag a stable release until
+  install/update checks pass.
 - **Exit:** published binaries install and update from the previous release
   on every supported platform, and release notes accurately describe the
   shipped behavior.

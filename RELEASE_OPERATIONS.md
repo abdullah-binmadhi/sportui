@@ -9,19 +9,20 @@ three native build jobs pass. Before creating a stable tag:
    intended commit and all target artifacts are present.
 2. Download `SHA256SUMS.txt` and every asset from the `rolling` release; verify
    each digest before running an installer.
-3. On Linux x86_64, macOS Apple Silicon, and Windows x86_64, install the
-   rolling build into a fresh user-owned location, run `sportui --version`,
-   then check for an update and confirm the explicit restart and “What's New”
-   flow. Repeat from the previous release when one exists.
-4. Do not publish a stable release until the supported-target install/update
-   checks have passed. Native runner smoke tests in CI verify each built
-   executable launches and reports the expected target, commit, channel, and
-   build date, but do not replace the install/update checks above.
+3. After publishing, CI runs each platform installer on a fresh native runner,
+   verifies the downloaded checksum, and checks `sportui --version` for the
+   expected target, commit, and channel.
+4. On Linux x86_64, macOS Apple Silicon, and Windows x86_64, also check the
+   explicit update confirmation, restart, and “What's New” flow from the
+   previous release. CI install smoke tests verify first install, not this
+   in-app upgrade path.
+5. Do not publish a stable release until supported-target install/update checks
+   have passed. Native executable smoke tests run before artifact upload;
+   checksum-verified installer smoke tests run after publication.
 
-The repository currently has no previous published release, so first-release
-validation cannot exercise an upgrade from an older public binary. Record this
-as outstanding until a rolling release has been installed on each supported
-platform.
+The first rolling release is now published, but no previous stable release
+exists. Exercise the rolling-to-rolling update on each supported platform
+before tagging the first stable release.
 
 ## Stable release
 
