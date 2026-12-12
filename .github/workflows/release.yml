@@ -39,7 +39,7 @@ jobs:
     runs-on: ${{ matrix.runner }}
     steps:
       - name: Check out source
-        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
 
@@ -109,7 +109,7 @@ jobs:
             > "release-out/${metadata_name}"
 
       - name: Upload target artifacts
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: sportui-release-${{ matrix.target }}
           path: release-out/*
@@ -120,16 +120,18 @@ jobs:
     name: Publish release
     needs: build
     runs-on: ubuntu-22.04
+    outputs:
+      channel: ${{ steps.release.outputs.channel }}
     permissions:
       contents: write
     steps:
       - name: Check out source
-        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
 
       - name: Download target artifacts
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           pattern: sportui-release-*
           path: release
@@ -246,3 +248,66 @@ jobs:
             --title "SportUI $RELEASE_TAG" \
             --notes-file release-notes.md \
             --latest
+
+  install-smoke:
+    name: Install smoke ${{ matrix.label }}
+    needs: publish
+    if: needs.publish.outputs.channel != ''
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - label: Linux x86_64
+            runner: ubuntu-22.04
+            target: x86_64-unknown-linux-gnu
+          - label: macOS Apple Silicon
+            runner: macos-15
+            target: aarch64-apple-darwin
+          - label: Windows x86_64
+            runner: windows-2022
+            target: x86_64-pc-windows-msvc
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - name: Check out installer scripts
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Install and verify Unix release
+        if: runner.os != 'Windows'
+        shell: bash
+        env:
+          RELEASE_CHANNEL: ${{ needs.publish.outputs.channel }}
+          EXPECTED_TARGET: ${{ matrix.target }}
+        run: |
+          set -euo pipefail
+          if [[ "$RUNNER_OS" == Linux ]]; then
+            bash scripts/install-linux.sh --channel "$RELEASE_CHANNEL"
+          else
+            bash scripts/install-macos.sh --channel "$RELEASE_CHANNEL"
+          fi
+          version_output="$("$HOME/.local/bin/sportui" --version)"
+          printf '%s\n' "$version_output"
+          for expected in "$RELEASE_CHANNEL" "$GITHUB_SHA" "$EXPECTED_TARGET"; do
+            if [[ "$version_output" != *"$expected"* ]]; then
+              echo "Installed binary metadata is missing: $expected" >&2
+              exit 1
+            fi
+          done
+
+      - name: Install and verify Windows release
+        if: runner.os == 'Windows'
+        shell: pwsh
+        env:
+          RELEASE_CHANNEL: ${{ needs.publish.outputs.channel }}
+          EXPECTED_TARGET: ${{ matrix.target }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          & .\scripts\install-windows.ps1 -Channel $env:RELEASE_CHANNEL
+          $binary = Join-Path $env:LOCALAPPDATA 'Programs\SportUI\sportui-windows-x86_64.exe'
+          $versionOutput = & $binary --version
+          if ($LASTEXITCODE -ne 0) { throw 'Installed binary did not start successfully.' }
+          foreach ($expected in @($env:RELEASE_CHANNEL, $env:GITHUB_SHA, $env:EXPECTED_TARGET)) {
+            if ($versionOutput -notlike "*$expected*") {
+              throw "Installed binary metadata is missing: $expected"
+            }
+          }
+          Write-Output $versionOutput
