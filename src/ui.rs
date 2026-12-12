@@ -198,10 +198,26 @@ fn render_match_lists(frame: &mut Frame<'_>, app: &App, area: Rect) {
             .split(area)
     };
 
-    if !app.freshness.fixtures_visible() || app.visible_fixtures().is_empty() {
+    let visible = app.visible_fixtures();
+    let live: Vec<_> = if app.live_feed_enabled {
+        app.live_fixtures.iter().collect()
+    } else {
+        visible
+            .iter()
+            .filter(|fixture| fixture.is_live())
+            .copied()
+            .collect()
+    };
+    let upcoming: Vec<_> = visible
+        .iter()
+        .filter(|fixture| !fixture.is_live())
+        .copied()
+        .collect();
+    if !app.freshness.fixtures_visible() && live.is_empty() {
         let message = app
-            .provider_message
+            .live_feed_message
             .as_deref()
+            .or(app.provider_message.as_deref())
             .unwrap_or("No fixtures for this date or filter.");
         frame.render_widget(
             Paragraph::new(message)
@@ -213,18 +229,42 @@ fn render_match_lists(frame: &mut Frame<'_>, app: &App, area: Rect) {
         return;
     }
 
-    let visible = app.visible_fixtures();
-    let live: Vec<_> = visible
-        .iter()
-        .filter(|fixture| fixture.is_live())
-        .copied()
-        .collect();
-    let upcoming: Vec<_> = visible
-        .iter()
-        .filter(|fixture| !fixture.is_live())
-        .copied()
-        .collect();
-    render_fixture_group(frame, app, "LIVE NOW", &live, sections[0]);
+    if live.is_empty() && app.live_feed_enabled {
+        let title = if app.live_feed_stale {
+            "LIVE NOW · STALE"
+        } else {
+            "LIVE NOW · API-FOOTBALL"
+        };
+        frame.render_widget(
+            Paragraph::new(
+                app.live_feed_message
+                    .as_deref()
+                    .unwrap_or("No confirmed live fixtures returned by API-Football."),
+            )
+            .style(Style::default().fg(MUTED))
+            .wrap(Wrap { trim: true })
+            .block(panel(title)),
+            sections[0],
+        );
+    } else {
+        let title = if app.live_feed_enabled {
+            let checked = app
+                .live_updated_at
+                .map(|updated_at| updated_at.format("%H:%M UTC").to_string())
+                .unwrap_or_else(|| "time unknown".to_owned());
+            if app.live_feed_stale {
+                format!("LAST KNOWN LIVE · STALE · checked {checked}")
+            } else {
+                format!(
+                    "LIVE NOW · API-FOOTBALL · {} · checked {checked} · coverage unknown",
+                    live.len()
+                )
+            }
+        } else {
+            "LIVE NOW".to_owned()
+        };
+        render_fixture_group(frame, app, &title, &live, sections[0]);
+    }
     if sections[1].height > 0 {
         render_fixture_group(frame, app, "OTHER FIXTURES", &upcoming, sections[1]);
     }
@@ -243,14 +283,14 @@ fn render_fixture_group(
         .map(|fixture| {
             let selected = app
                 .selected_fixture()
-                .is_some_and(|selected| selected.id == fixture.id);
+                .is_some_and(|selected| std::ptr::eq(selected, *fixture));
             ListItem::new(fixture_line(app, fixture, selected, widths))
         })
         .collect();
     let mut state = ListState::default();
     state.select(fixtures.iter().position(|fixture| {
         app.selected_fixture()
-            .is_some_and(|selected| selected.id == fixture.id)
+            .is_some_and(|selected| std::ptr::eq(selected, *fixture))
     }));
     let list = List::new(items)
         .highlight_style(Style::default().fg(GREEN).add_modifier(Modifier::BOLD))

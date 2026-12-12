@@ -4,7 +4,7 @@ use anyhow::Result;
 
 use crate::{
     playback::browser_command,
-    providers::{DataProvider, stream::EnvironmentStreamProvider},
+    providers::{DataProvider, api_football::ApiFootballClient, stream::EnvironmentStreamProvider},
 };
 
 pub async fn run() -> Result<()> {
@@ -25,6 +25,30 @@ pub async fn run() -> Result<()> {
                 println!("football-data.org token: configured (value hidden)");
             }
         }
+    }
+
+    match ApiFootballClient::from_env() {
+        Ok(Some(provider)) => match provider.live_fixtures().await {
+            Ok(fixtures) => {
+                let confirmed_live = fixtures.iter().filter(|fixture| fixture.is_live()).count();
+                let half_time = fixtures
+                    .iter()
+                    .filter(|fixture| {
+                        matches!(fixture.status, crate::domain::MatchStatus::HalfTime)
+                    })
+                    .count();
+                println!(
+                    "API-Football live feed: endpoint available; {} confirmed ({} in-play, {} half-time), {} returned; freshness checked now; account coverage not verified",
+                    confirmed_live,
+                    confirmed_live.saturating_sub(half_time),
+                    half_time,
+                    fixtures.len()
+                );
+            }
+            Err(error) => println!("API-Football live feed: unavailable ({error:#})"),
+        },
+        Ok(None) => println!("API-Football live feed: not configured (set API_FOOTBALL_KEY)"),
+        Err(_) => println!("API-Football live feed: invalid configuration (value hidden)"),
     }
 
     match EnvironmentStreamProvider::from_env() {

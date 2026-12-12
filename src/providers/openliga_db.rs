@@ -124,6 +124,15 @@ impl OpenLigaDbClient {
             .as_ref()
             .into_iter()
             .flatten()
+            .filter(|league| {
+                is_in_scope_league(
+                    league
+                        .sport
+                        .as_ref()
+                        .and_then(|sport| sport.sport_name.as_deref()),
+                    league.name.as_deref(),
+                )
+            })
             .filter_map(|league| {
                 Some(Competition {
                     id: league.id?,
@@ -287,6 +296,28 @@ impl OpenLigaDbClient {
     }
 }
 
+fn is_football_sport(sport: &str) -> bool {
+    let sport = sport.trim().to_lowercase();
+    matches!(
+        sport.as_str(),
+        "fußball"
+            | "frauenfußball"
+            | "football"
+            | "women's football"
+            | "women football"
+            | "soccer"
+            | "women's soccer"
+    )
+}
+
+fn is_in_scope_league(sport: Option<&str>, name: Option<&str>) -> bool {
+    let is_real_competition = name.is_some_and(|name| {
+        let name = name.trim().to_lowercase();
+        !name.contains("test") && !name.contains("freundschaft") && !name.contains("friendly")
+    });
+    sport.is_some_and(is_football_sport) && is_real_competition
+}
+
 fn current_season_start() -> i32 {
     let today = Utc::now().date_naive();
     if today.month() >= 7 {
@@ -336,6 +367,14 @@ struct ApiLeague {
     name: Option<String>,
     #[serde(rename = "leagueShortcut")]
     shortcut: Option<String>,
+    #[serde(default)]
+    sport: Option<ApiSport>,
+}
+
+#[derive(Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ApiSport {
+    sport_name: Option<String>,
 }
 
 #[derive(Clone, Deserialize)]
@@ -576,13 +615,40 @@ mod tests {
     #[test]
     fn decodes_competition_catalog_entries() {
         let league: ApiLeague = serde_json::from_str(
-            r#"{"leagueId": 1, "leagueName": "1. Bundesliga", "leagueShortcut": "bl1"}"#,
+            r#"{"leagueId": 1, "leagueName": "1. Bundesliga", "leagueShortcut": "bl1", "sport": {"sportId": 1, "sportName": "Fußball"}}"#,
         )
         .expect("league catalog JSON");
 
         assert_eq!(league.id, Some(1));
         assert_eq!(league.name.as_deref(), Some("1. Bundesliga"));
         assert_eq!(league.shortcut.as_deref(), Some("bl1"));
+        assert!(
+            league
+                .sport
+                .as_ref()
+                .and_then(|sport| sport.sport_name.as_deref())
+                .is_some_and(is_football_sport)
+        );
+    }
+
+    #[test]
+    fn catalog_filter_includes_womens_football_but_excludes_test_and_other_sports() {
+        assert!(is_football_sport("Fußball"));
+        assert!(is_football_sport("Frauenfußball"));
+        assert!(!is_football_sport("Eishockey"));
+        assert!(!is_football_sport("American Football"));
+        assert!(!is_football_sport("Test"));
+        assert!(is_in_scope_league(
+            Some("Frauenfußball"),
+            Some("Frauen-Bundesliga")
+        ));
+        assert!(!is_in_scope_league(Some("Eishockey"), Some("DEL")));
+        assert!(!is_in_scope_league(Some("Fußball"), Some("Testliga")));
+        assert!(!is_in_scope_league(
+            Some("Fußball"),
+            Some("Freundschafts-und Testspiele")
+        ));
+        assert!(!is_in_scope_league(None, Some("Unclassified league")));
     }
 
     #[test]

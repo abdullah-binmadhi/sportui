@@ -94,6 +94,11 @@ pub struct App {
     pub competitions: Vec<crate::domain::Competition>,
     pub competition_catalog_loading: bool,
     pub competition_catalog_error: Option<String>,
+    pub live_fixtures: Vec<Fixture>,
+    pub live_updated_at: Option<chrono::DateTime<chrono::Utc>>,
+    pub live_feed_enabled: bool,
+    pub live_feed_stale: bool,
+    pub live_feed_message: Option<String>,
     pub preferences: Preferences,
     pub competition_filter: Option<u32>,
     pub team_filter: Option<u32>,
@@ -102,6 +107,7 @@ pub struct App {
     competition_selection_requires_fetch: bool,
     pub show_lineups: bool,
     pub should_quit: bool,
+    live_feed_selected: bool,
     demo_mode: bool,
     has_provider_data: bool,
     stream_provider: EnvironmentStreamProvider,
@@ -139,6 +145,13 @@ impl Default for App {
                 }),
             competition_catalog_loading: false,
             competition_catalog_error: None,
+            live_fixtures: Vec::new(),
+            live_updated_at: None,
+            live_feed_enabled: false,
+            live_feed_stale: false,
+            live_feed_message: Some(
+                "Set API_FOOTBALL_KEY to enable account-wide confirmed live fixtures.".to_owned(),
+            ),
             preferences: Preferences::default(),
             competition_filter: None,
             team_filter: None,
@@ -147,6 +160,7 @@ impl Default for App {
             competition_selection_requires_fetch: false,
             show_lineups: false,
             should_quit: false,
+            live_feed_selected: false,
             demo_mode: true,
             has_provider_data: false,
             stream_provider: EnvironmentStreamProvider::default(),
@@ -158,6 +172,7 @@ impl Default for App {
 impl App {
     pub async fn run(mut self, terminal: &mut ratatui::DefaultTerminal) -> Result<()> {
         let provider = DataProvider::from_env()?;
+        let live_provider = crate::providers::api_football::ApiFootballClient::from_env()?;
         self.stream_provider = EnvironmentStreamProvider::from_env()?;
         let data_source_id = provider
             .as_ref()
@@ -166,6 +181,13 @@ impl App {
         let preferences = PreferencesStore::new(&data_source_id)?;
         self.preferences = preferences.load().await?;
         self.demo_mode = provider.is_none();
+        self.live_feed_enabled = live_provider.is_some();
+        if self.live_feed_enabled {
+            self.live_feed_message = Some(
+                "API-Football account coverage is unverified until its league catalog is checked."
+                    .to_owned(),
+            );
+        }
         self.competition_selection_requires_fetch = provider
             .as_ref()
             .is_some_and(DataProvider::competition_selection_requires_fetch);
@@ -199,11 +221,14 @@ impl App {
         let initial_date = self.current_date;
         tokio::spawn(service::run(
             provider,
-            cache,
+            cache.clone(),
             initial_date,
             command_receiver,
-            update_sender,
+            update_sender.clone(),
         ));
+        if let Some(live_provider) = live_provider {
+            tokio::spawn(service::run_live(live_provider, cache, update_sender));
+        }
 
         let mut events = EventStream::new();
         let mut ticker = tokio::time::interval(Duration::from_secs(1));
@@ -222,7 +247,10 @@ impl App {
                         self.handle_update(update);
                     }
                 }
-                _ = ticker.tick() => self.check_reminders(),
+                _ = ticker.tick() => {
+                    self.check_reminders();
+                    self.expire_stale_live_feed();
+                },
             }
         }
 
@@ -268,15 +296,30 @@ impl App {
                 }
 
                 match key.code {
-                    KeyCode::Esc => self.screen = Screen::Home,
+                    KeyCode::Esc => {
+                        self.screen = Screen::Home;
+                        if self.live_feed_enabled && !self.live_fixtures.is_empty() {
+                            self.live_feed_selected = true;
+                            self.selected = 0;
+                        }
+                    }
                     KeyCode::Char('q') => self.should_quit = true,
                     KeyCode::Char('?') => self.overlay = Some(Overlay::Help),
                     KeyCode::Char('/') => {
                         self.search_input = self.search_query.clone();
                         self.overlay = Some(Overlay::Search);
                     }
-                    KeyCode::Char('h') | KeyCode::Char('1') => self.screen = Screen::Home,
-                    KeyCode::Char('f') | KeyCode::Char('2') => self.screen = Screen::Fixtures,
+                    KeyCode::Char('h') | KeyCode::Char('1') => {
+                        self.screen = Screen::Home;
+                        self.live_feed_selected =
+                            self.live_feed_enabled && !self.live_fixtures.is_empty();
+                        self.selected = 0;
+                    }
+                    KeyCode::Char('f') | KeyCode::Char('2') => {
+                        self.screen = Screen::Fixtures;
+                        self.live_feed_selected = false;
+                        self.selected = 0;
+                    }
                     KeyCode::Char('r') => self.refresh(commands),
                     KeyCode::Char('d') if self.demo_mode => self.cycle_demo_state(),
                     KeyCode::Char('c') => self.open_competition_picker(),
@@ -352,6 +395,57 @@ impl App {
 
     fn handle_update(&mut self, update: DataUpdate) {
         match update {
+            DataUpdate::LiveSnapshot {
+                fixtures,
+                fetched_at,
+                from_cache,
+                warning,
+            } => {
+                self.live_fixtures = fixtures;
+                self.live_updated_at = Some(fetched_at);
+                self.live_feed_stale = from_cache;
+                if self.screen == Screen::Home && !self.live_fixtures.is_empty() {
+                    self.live_feed_selected = true;
+                    self.selected = self.selected.min(self.live_fixtures.len() - 1);
+                } else if self.live_fixtures.is_empty() {
+                    self.live_feed_selected = false;
+                    self.selected = 0;
+                }
+                if from_cache {
+                    for fixture in &mut self.live_fixtures {
+                        fixture.status = MatchStatus::Delayed("STALE".to_owned());
+                    }
+                }
+                self.live_feed_message = Some(format!(
+                    "API-Football · {} {} · checked {} UTC · account coverage unverified{}",
+                    self.live_fixtures.len(),
+                    if from_cache {
+                        "cached"
+                    } else {
+                        "confirmed live"
+                    },
+                    fetched_at.format("%H:%M"),
+                    warning
+                        .as_deref()
+                        .map(|message| format!(" · {message}"))
+                        .unwrap_or_default()
+                ));
+            }
+            DataUpdate::LiveFailed(message) => {
+                if !self.live_fixtures.is_empty() {
+                    self.live_feed_stale = true;
+                    for fixture in &mut self.live_fixtures {
+                        fixture.status = MatchStatus::Delayed("STALE".to_owned());
+                    }
+                }
+                self.live_feed_message = Some(match self.live_updated_at {
+                    Some(updated_at) => format!(
+                        "API-Football refresh failed; last successful update {} UTC · {message}",
+                        updated_at.format("%H:%M")
+                    ),
+                    None => format!("API-Football live feed unavailable · {message}"),
+                });
+            }
             DataUpdate::Snapshot {
                 date,
                 snapshot,
@@ -459,6 +553,11 @@ impl App {
     }
 
     fn toggle_team_follow(&mut self, follow_home: bool, preferences: &mpsc::Sender<Preferences>) {
+        if self.live_feed_selected {
+            self.preference_message =
+                Some("Following is available for schedule-provider fixtures only.".to_owned());
+            return;
+        }
         let Some(fixture) = self.selected_fixture() else {
             return;
         };
@@ -474,6 +573,11 @@ impl App {
     }
 
     fn toggle_competition_follow(&mut self, preferences: &mpsc::Sender<Preferences>) {
+        if self.live_feed_selected {
+            self.preference_message =
+                Some("Following is available for schedule-provider fixtures only.".to_owned());
+            return;
+        }
         let Some(fixture) = self.selected_fixture() else {
             return;
         };
@@ -486,6 +590,11 @@ impl App {
     }
 
     fn toggle_reminder(&mut self, preferences: &mpsc::Sender<Preferences>) {
+        if self.live_feed_selected {
+            self.preference_message =
+                Some("Reminders are available for schedule-provider fixtures only.".to_owned());
+            return;
+        }
         let Some(fixture) = self.selected_fixture() else {
             self.preference_message =
                 Some("Select a fixture before setting a reminder.".to_owned());
@@ -701,6 +810,24 @@ impl App {
         }
     }
 
+    fn expire_stale_live_feed(&mut self) {
+        let stale_ttl =
+            chrono::Duration::from_std(crate::providers::api_football::STALE_SNAPSHOT_TTL)
+                .unwrap_or_else(|_| chrono::Duration::minutes(30));
+        if self.live_feed_stale
+            && self
+                .live_updated_at
+                .is_some_and(|updated_at| Utc::now().signed_duration_since(updated_at) >= stale_ttl)
+        {
+            self.live_fixtures.clear();
+            self.live_updated_at = None;
+            self.live_feed_selected = false;
+            self.selected = 0;
+            self.live_feed_message =
+                Some("Saved live snapshot expired; waiting for fresh provider data.".to_owned());
+        }
+    }
+
     pub fn visible_fixtures(&self) -> Vec<&Fixture> {
         let query = self.search_query.to_lowercase();
         self.fixtures
@@ -773,10 +900,20 @@ impl App {
     }
 
     pub fn has_reminder(&self, fixture: &Fixture) -> bool {
-        self.preferences.reminders.contains(&fixture.id)
+        !self.is_live_feed_fixture(fixture) && self.preferences.reminders.contains(&fixture.id)
     }
 
     fn move_selection(&mut self, direction: isize) {
+        if self.live_feed_selected && !self.live_fixtures.is_empty() {
+            let last = self.live_fixtures.len() - 1;
+            self.selected = if direction < 0 {
+                self.selected.saturating_sub(1)
+            } else {
+                (self.selected + 1).min(last)
+            };
+            self.stream_message = None;
+            return;
+        }
         let fixtures = self.visible_fixtures();
         if fixtures.is_empty() {
             self.selected = 0;
@@ -796,7 +933,11 @@ impl App {
     }
 
     pub fn selected_fixture(&self) -> Option<&Fixture> {
-        self.visible_fixtures().get(self.selected).copied()
+        if self.live_feed_selected {
+            self.live_fixtures.get(self.selected)
+        } else {
+            self.visible_fixtures().get(self.selected).copied()
+        }
     }
 
     pub fn is_demo_mode(&self) -> bool {
@@ -804,10 +945,25 @@ impl App {
     }
 
     pub fn stream_resolution(&self, fixture: &Fixture) -> StreamResolution<'_> {
-        self.stream_provider.resolve(fixture)
+        if self.is_live_feed_fixture(fixture) {
+            StreamResolution::Unavailable
+        } else {
+            self.stream_provider.resolve(fixture)
+        }
+    }
+
+    fn is_live_feed_fixture(&self, fixture: &Fixture) -> bool {
+        self.live_fixtures
+            .iter()
+            .any(|live_fixture| std::ptr::eq(live_fixture, fixture))
     }
 
     fn open_stream_page(&mut self) {
+        if self.live_feed_selected {
+            self.stream_message =
+                Some("No provider-page mapping is available for this live-feed match.".to_owned());
+            return;
+        }
         let Some(fixture) = self.selected_fixture() else {
             self.stream_message =
                 Some("Select a match before opening its provider page.".to_owned());
@@ -849,6 +1005,110 @@ fn next_filter(values: Vec<u32>, current: Option<u32>) -> Option<u32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn live_feed_success_is_independent_and_stale_results_are_not_live() {
+        let mut app = App {
+            live_feed_enabled: true,
+            ..App::default()
+        };
+        let mut fixture = mock::fixtures()[0].clone();
+        app.handle_update(DataUpdate::LiveSnapshot {
+            fixtures: vec![fixture.clone()],
+            fetched_at: Utc::now(),
+            from_cache: false,
+            warning: None,
+        });
+        assert_eq!(app.live_fixtures.len(), 1);
+        assert!(!app.live_feed_stale);
+        assert!(app.live_feed_selected);
+        assert!(app.live_fixtures[0].is_live());
+
+        app.handle_update(DataUpdate::LiveFailed(
+            "temporary provider outage".to_owned(),
+        ));
+        assert!(app.live_feed_stale);
+        assert!(!app.live_fixtures[0].is_live());
+        assert!(matches!(
+            app.live_fixtures[0].status,
+            MatchStatus::Delayed(ref state) if state == "STALE"
+        ));
+
+        fixture.status = MatchStatus::HalfTime;
+        app.handle_update(DataUpdate::LiveSnapshot {
+            fixtures: vec![fixture],
+            fetched_at: Utc::now(),
+            from_cache: false,
+            warning: None,
+        });
+        assert!(!app.live_feed_stale);
+        assert!(app.live_fixtures[0].is_live());
+    }
+
+    #[test]
+    fn global_live_match_can_be_selected_without_using_schedule_provider_ids() {
+        let mut schedule_fixture = mock::fixtures()[0].clone();
+        schedule_fixture.id = 987;
+        let mut live_fixture = schedule_fixture.clone();
+        live_fixture.home.name = "Global-feed home".to_owned();
+        let mut app = App {
+            fixtures: vec![schedule_fixture],
+            live_fixtures: vec![live_fixture],
+            live_feed_enabled: true,
+            live_feed_selected: true,
+            preferences: Preferences {
+                reminders: vec![987],
+                ..Preferences::default()
+            },
+            ..App::default()
+        };
+
+        assert_eq!(
+            app.selected_fixture()
+                .map(|fixture| fixture.home.name.as_str()),
+            Some("Global-feed home")
+        );
+        assert!(!app.has_reminder(app.selected_fixture().expect("selected live fixture")));
+        assert!(
+            app.stream_resolution(app.selected_fixture().expect("selected live fixture"))
+                .page()
+                .is_none()
+        );
+        app.open_stream_page();
+        assert!(
+            app.stream_message
+                .as_deref()
+                .is_some_and(|message| message.contains("No provider-page mapping"))
+        );
+
+        let (preferences, _receiver) = mpsc::channel(1);
+        app.toggle_reminder(&preferences);
+        assert_eq!(app.preferences.reminders, vec![987]);
+    }
+
+    #[test]
+    fn cached_live_snapshot_is_stale_and_expires() {
+        let fetched_at = Utc::now()
+            - chrono::Duration::from_std(crate::providers::api_football::STALE_SNAPSHOT_TTL)
+                .expect("valid TTL")
+            - chrono::Duration::seconds(1);
+        let mut app = App {
+            live_feed_enabled: true,
+            ..App::default()
+        };
+        let mut fixture = mock::fixtures()[0].clone();
+        fixture.status = MatchStatus::Live { minute: Some(20) };
+        app.handle_update(DataUpdate::LiveSnapshot {
+            fixtures: vec![fixture],
+            fetched_at,
+            from_cache: true,
+            warning: None,
+        });
+        assert!(app.live_feed_stale);
+        app.expire_stale_live_feed();
+        assert!(app.live_fixtures.is_empty());
+        assert!(app.live_updated_at.is_none());
+    }
 
     #[test]
     fn demo_states_cover_stale_and_failure_conditions_then_recover() {

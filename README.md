@@ -5,6 +5,9 @@ football-data.org v4 when its token is configured; otherwise it uses
 OpenLigaDB's community Bundesliga data. Select demo fixtures explicitly with
 `SPORTUI_DATA_PROVIDER=demo`. No broadcaster is connected.
 
+The investigation and phased plan for all-league live-match detection is in
+[`LIVE_MATCH_DETECTION_PLAN.md`](LIVE_MATCH_DETECTION_PLAN.md).
+
 ## Install and run
 
 Install a Rust stable toolchain with Cargo, then build from this workspace:
@@ -31,6 +34,8 @@ syntax, the platform browser launcher, and whether `mpv` is on `PATH`. With a
 football-data.org token configured, the provider check makes one authenticated
 request and may count against the account quota. The app also requests the
 provider's competition catalog at startup, in addition to fixture requests.
+With `API_FOOTBALL_KEY` configured, diagnostics also requests the global live
+fixtures endpoint once and may count against that account's quota.
 OpenLigaDB diagnostics checks
 the configured league and fetches today's fixtures (including an initial
 season request). `mpv` is optional and its availability is diagnostic only;
@@ -74,6 +79,38 @@ secret/environment management for persistent configuration. SportUI identifies
 football-data.org as the data source in the UI. No permission to redistribute
 provider data is implied; verify the terms for your own plan and use.
 
+### Account-wide confirmed live feed
+
+The Home screen can use API-Football's global `fixtures?live=all` endpoint
+independently of the selected schedule provider and competition. Configure an
+API-Sports/API-Football key in the process environment:
+
+```sh
+export API_FOOTBALL_KEY='your-api-football-key'
+cargo run
+```
+
+PowerShell:
+
+```powershell
+$env:API_FOOTBALL_KEY = 'your-api-football-key'
+cargo run
+```
+
+The key is sent in an HTTP header and is never placed in a URL, cache, or
+diagnostic output. The live feed polls every 15 minutes by default to limit
+quota use; check the current allowance and terms on your account before
+enabling it. A 429 response honors `Retry-After` when supplied. API-Football
+returns only the fixtures visible to that account, so an empty result or a
+successful request does not prove complete coverage of every SportUI league.
+The UI reports this limitation and marks retained results stale after an
+error, removing their LIVE status until a successful refresh. A successful
+snapshot is saved locally and can be restored as stale after restart for up to
+30 minutes; stale records expire after that. Transient errors use capped
+exponential backoff with jitter. The existing schedule provider and its
+fixture list remain separate. `--diagnose` performs one authenticated live
+request when this key is configured.
+
 To select OpenLigaDB explicitly, or override its default first Bundesliga
 (`bl1`) and current season:
 
@@ -93,7 +130,8 @@ SportUI loads the available OpenLigaDB competition catalog for the configured
 season; use `c` to select a league for the current run. The default league and
 season are `bl1` and the current season start year. Set `OPENLIGADB_LEAGUE` or
 `OPENLIGADB_SEASON` to change those startup defaults. A selected league is not
-persisted between runs.
+persisted between runs. Its picker includes catalog entries identified as
+football or women's football and omits other sports and test/friendly entries.
 OpenLigaDB does not provide a confirmed live-match state in this adapter, so an
 unfinished match after kickoff is shown as `STATUS UNKNOWN`, not `LIVE`.
 Use `SPORTUI_DATA_PROVIDER=demo` if you want the illustrative fixtures instead.
@@ -135,7 +173,9 @@ SportUI at kickoff while that fixture date is loaded.
 
 ## Controls
 
-- `↑` / `↓` or `j` / `k`: select a match
+- On Home, `↑` / `↓` or `j` / `k` select global live-feed matches when
+  configured; `f` switches to the schedule fixture list.
+- `↑` / `↓` or `j` / `k`: select a match in Fixtures
 - `Enter`: open the match center; `Esc`: return
 - `h` / `1`: Home; `f` / `2`: Fixtures
 - `c`: open the provider competition catalog; `t`: cycle team filters

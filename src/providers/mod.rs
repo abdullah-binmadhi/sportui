@@ -5,6 +5,7 @@ use chrono::{NaiveDate, Utc};
 
 use crate::domain::Fixture;
 
+pub mod api_football;
 pub mod football_data;
 pub mod openliga_db;
 pub mod stream;
