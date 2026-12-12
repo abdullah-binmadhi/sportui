@@ -12,20 +12,15 @@ use crate::{
     domain::{DataFreshness, Fixture, LineupPlayer, MatchEventKind, MatchStatus},
 };
 
-const BG: Color = Color::Rgb(12, 17, 26);
-const PANEL: Color = Color::Rgb(22, 30, 43);
 const MUTED: Color = Color::Rgb(146, 160, 179);
 const TEXT: Color = Color::Rgb(231, 238, 247);
 const GREEN: Color = Color::Rgb(65, 212, 145);
+const FIELD: Color = Color::Rgb(112, 190, 126);
+const BORDER: Color = Color::Rgb(64, 148, 85);
 const AMBER: Color = Color::Rgb(255, 190, 92);
 const RED: Color = Color::Rgb(255, 111, 121);
-const BLUE: Color = Color::Rgb(93, 171, 255);
 
 pub fn render(frame: &mut Frame<'_>, app: &App) {
-    frame.render_widget(
-        Block::default().style(Style::default().bg(BG)),
-        frame.area(),
-    );
     let areas = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
@@ -47,6 +42,7 @@ pub fn render(frame: &mut Frame<'_>, app: &App) {
         Some(Overlay::Help) => render_help(frame, frame.area()),
         Some(Overlay::Search) => render_search(frame, app, frame.area()),
         Some(Overlay::Reminder) => render_reminder(frame, app, frame.area()),
+        Some(Overlay::Competitions) => render_competitions(frame, app, frame.area()),
         None => {}
     }
 }
@@ -82,8 +78,7 @@ fn render_header(frame: &mut Frame<'_>, app: &App, area: Rect) {
         .block(
             Block::default()
                 .borders(Borders::ALL)
-                .border_style(Style::default().fg(Color::Rgb(45, 59, 78)))
-                .style(Style::default().bg(PANEL)),
+                .border_style(Style::default().fg(BORDER)),
         ),
         header[0],
     );
@@ -100,8 +95,7 @@ fn render_header(frame: &mut Frame<'_>, app: &App, area: Rect) {
             .block(
                 Block::default()
                     .borders(Borders::ALL)
-                    .border_style(Style::default().fg(Color::Rgb(45, 59, 78)))
-                    .style(Style::default().bg(PANEL)),
+                    .border_style(Style::default().fg(BORDER)),
             ),
         header[1],
     );
@@ -139,7 +133,7 @@ fn render_data_status(frame: &mut Frame<'_>, app: &App, area: Rect) {
         DataFreshness::Fresh => GREEN,
         DataFreshness::Cached | DataFreshness::Offline => AMBER,
         DataFreshness::ApiError => RED,
-        DataFreshness::Loading => BLUE,
+        DataFreshness::Loading => FIELD,
         DataFreshness::Empty => MUTED,
         DataFreshness::Demo => AMBER,
     };
@@ -158,7 +152,7 @@ fn render_data_status(frame: &mut Frame<'_>, app: &App, area: Rect) {
     let source = if app.is_demo_mode() {
         "illustrative fixtures"
     } else {
-        "football-data.org v4"
+        &app.data_source
     };
     let mut lines = vec![Line::from(vec![
         Span::styled(
@@ -167,7 +161,7 @@ fn render_data_status(frame: &mut Frame<'_>, app: &App, area: Rect) {
         ),
         Span::styled(format!(" · {date} · {updated}"), Style::default().fg(MUTED)),
         Span::styled(format!(" · {source}"), Style::default().fg(MUTED)),
-        Span::styled(format!(" · {filter}"), Style::default().fg(BLUE)),
+        Span::styled(format!(" · {filter}"), Style::default().fg(FIELD)),
     ])];
     if let Some(message) = &app.provider_message {
         lines.push(Line::from(Span::styled(
@@ -184,8 +178,7 @@ fn render_data_status(frame: &mut Frame<'_>, app: &App, area: Rect) {
             .block(
                 Block::default()
                     .borders(Borders::ALL)
-                    .border_style(Style::default().fg(Color::Rgb(45, 59, 78)))
-                    .style(Style::default().bg(PANEL)),
+                    .border_style(Style::default().fg(BORDER)),
             )
             .wrap(Wrap { trim: true }),
         area,
@@ -244,13 +237,14 @@ fn render_fixture_group(
     fixtures: &[&Fixture],
     area: Rect,
 ) {
+    let widths = team_name_widths(fixtures);
     let items: Vec<ListItem<'_>> = fixtures
         .iter()
         .map(|fixture| {
             let selected = app
                 .selected_fixture()
                 .is_some_and(|selected| selected.id == fixture.id);
-            ListItem::new(fixture_line(app, fixture, selected))
+            ListItem::new(fixture_line(app, fixture, selected, widths))
         })
         .collect();
     let mut state = ListState::default();
@@ -259,23 +253,49 @@ fn render_fixture_group(
             .is_some_and(|selected| selected.id == fixture.id)
     }));
     let list = List::new(items)
-        .highlight_style(
-            Style::default()
-                .bg(Color::Rgb(35, 50, 67))
-                .add_modifier(Modifier::BOLD),
-        )
-        .highlight_symbol("  ")
+        .highlight_style(Style::default().fg(GREEN).add_modifier(Modifier::BOLD))
+        .highlight_symbol("")
         .block(panel(title));
     frame.render_stateful_widget(list, area, &mut state);
 }
 
-fn fixture_line(app: &App, fixture: &Fixture, selected: bool) -> Line<'static> {
+#[derive(Clone, Copy)]
+struct TeamNameWidths {
+    home: usize,
+    away: usize,
+}
+
+fn team_name_widths(fixtures: &[&Fixture]) -> TeamNameWidths {
+    TeamNameWidths {
+        home: fixtures
+            .iter()
+            .map(|fixture| fixture.home.name.chars().count())
+            .max()
+            .unwrap_or_default(),
+        away: fixtures
+            .iter()
+            .map(|fixture| fixture.away.name.chars().count())
+            .max()
+            .unwrap_or_default(),
+    }
+}
+
+fn fixture_line(
+    app: &App,
+    fixture: &Fixture,
+    selected: bool,
+    widths: TeamNameWidths,
+) -> Line<'static> {
+    let home_score = score_part(fixture.score.home);
+    let away_score = score_part(fixture.score.away);
     let score = format!(
-        "{} {} - {} {}",
-        fixture.home.code,
-        score_part(fixture.score.home),
-        score_part(fixture.score.away),
-        fixture.away.code
+        "{:<home_width$} {:>2} - {:<2} {:<away_width$}",
+        fixture.home.name,
+        home_score,
+        away_score,
+        fixture.away.name,
+        home_width = widths.home,
+        away_width = widths.away,
     );
     let status = app.fixture_status_label(fixture);
     let goal_hint = fixture
@@ -295,18 +315,28 @@ fn fixture_line(app: &App, fixture: &Fixture, selected: bool) -> Line<'static> {
         ""
     };
     let event_hint = format!("{goal_hint}{countdown}{reminder}");
-    let mut spans = vec![
+    let marker = if selected { "› " } else { "  " };
+    let marker_color = if selected { GREEN } else { MUTED };
+    let spans = vec![
+        Span::styled(marker, Style::default().fg(marker_color)),
         Span::styled(
-            format!(" {score:<25}"),
+            format!("{score}  │ "),
             Style::default().fg(TEXT).add_modifier(Modifier::BOLD),
         ),
-        Span::styled(format!("{status:<6}"), Style::default().fg(GREEN)),
+        Span::styled(status, Style::default().fg(GREEN)),
         Span::styled(event_hint, Style::default().fg(MUTED)),
     ];
-    if selected {
-        spans.insert(0, Span::styled("› ", Style::default().fg(GREEN)));
-    }
     Line::from(spans)
+}
+
+fn fixture_score_text(fixture: &Fixture) -> String {
+    format!(
+        "{} {} - {} {}",
+        fixture.home.name,
+        score_part(fixture.score.home),
+        score_part(fixture.score.away),
+        fixture.away.name
+    )
 }
 
 fn score_part(score: Option<u16>) -> String {
@@ -319,12 +349,16 @@ fn filter_label(app: &App) -> String {
     let competition = app
         .competition_filter
         .and_then(|id| {
-            app.fixtures
+            app.competitions
                 .iter()
-                .find(|fixture| fixture.competition.id == id)
-                .map(|fixture| fixture.competition.name.as_str())
+                .find(|competition| competition.id == id)
+                .map(|competition| competition.name.as_str())
         })
-        .unwrap_or("All competitions");
+        .unwrap_or(if app.data_source.starts_with("OpenLigaDB") {
+            "Configured league"
+        } else {
+            "All competitions"
+        });
     let team = app
         .team_filter
         .and_then(|id| {
@@ -339,7 +373,7 @@ fn filter_label(app: &App) -> String {
             })
         })
         .unwrap_or("All teams");
-    format!("{competition} / {team}")
+    format!("{competition} / {team} / {}", app.match_filter.label())
 }
 
 fn render_following(frame: &mut Frame<'_>, app: &App, area: Rect) {
@@ -406,7 +440,7 @@ fn render_following(frame: &mut Frame<'_>, app: &App, area: Rect) {
                     "All matches"
                 }
             ),
-            Style::default().fg(BLUE),
+            Style::default().fg(FIELD),
         )),
         Line::from(Span::styled(
             format!(
@@ -447,6 +481,24 @@ fn render_following(frame: &mut Frame<'_>, app: &App, area: Rect) {
 }
 
 fn render_fixtures(frame: &mut Frame<'_>, app: &App, area: Rect) {
+    if app.freshness == DataFreshness::Empty {
+        frame.render_widget(
+            Paragraph::new(
+                app.provider_message
+                    .as_deref()
+                    .unwrap_or("No fixtures for this date and competition."),
+            )
+            .style(Style::default().fg(MUTED))
+            .block(panel(format!(
+                "FIXTURES · {} · {}",
+                app.current_date,
+                filter_label(app)
+            )))
+            .wrap(Wrap { trim: true }),
+            area,
+        );
+        return;
+    }
     if !app.freshness.fixtures_visible() {
         render_data_status(frame, app, area);
         return;
@@ -471,12 +523,6 @@ fn render_fixtures(frame: &mut Frame<'_>, app: &App, area: Rect) {
         .enumerate()
         .map(|(index, fixture)| {
             let marker = if index == app.selected { "› " } else { "  " };
-            let text = format!(
-                "{marker}{:<22}  {:<25}  {}",
-                fixture.competition.name,
-                format!("{} - {}", fixture.home.name, fixture.away.name),
-                app.fixture_status_label(fixture)
-            );
             let countdown = app
                 .kickoff_countdown(fixture)
                 .map(|value| format!(" · {value}"))
@@ -486,8 +532,45 @@ fn render_fixtures(frame: &mut Frame<'_>, app: &App, area: Rect) {
             } else {
                 ""
             };
+            let width = area.width.saturating_sub(2).max(1) as usize;
+            let mut lines = if area.width < 84 {
+                let mut lines = wrap_text(&format!("{marker}{}", fixture.competition.name), width);
+                lines.extend(wrap_text(
+                    &format!("  {} - {}", fixture.home.name, fixture.away.name),
+                    width,
+                ));
+                lines.extend(wrap_text(
+                    &format!(
+                        "  {}{}{}",
+                        app.fixture_status_label(fixture),
+                        countdown,
+                        reminder
+                    ),
+                    width,
+                ));
+                lines
+            } else {
+                wrap_text(
+                    &format!(
+                        "{marker}{} · {} - {} · {}{}{}",
+                        fixture.competition.name,
+                        fixture.home.name,
+                        fixture.away.name,
+                        app.fixture_status_label(fixture),
+                        countdown,
+                        reminder
+                    ),
+                    width,
+                )
+            };
+            if lines.is_empty() {
+                lines.push(String::new());
+            }
             ListItem::new(
-                Line::from(format!("{text}{countdown}{reminder}")).style(Style::default().fg(TEXT)),
+                lines
+                    .into_iter()
+                    .map(|line| Line::from(line).style(Style::default().fg(TEXT)))
+                    .collect::<Vec<_>>(),
             )
         })
         .collect();
@@ -495,24 +578,58 @@ fn render_fixtures(frame: &mut Frame<'_>, app: &App, area: Rect) {
     state.select(Some(app.selected));
     frame.render_stateful_widget(
         List::new(items)
-            .highlight_style(
-                Style::default()
-                    .bg(Color::Rgb(35, 50, 67))
-                    .add_modifier(Modifier::BOLD),
-            )
+            .highlight_style(Style::default().fg(GREEN).add_modifier(Modifier::BOLD))
             .block(panel(format!(
-                "FIXTURES · {} · {:?}{}",
+                "FIXTURES · {} · {:?} · {}{}{}",
                 app.current_date,
                 app.preferences.timezone,
+                filter_label(app),
                 if app.search_query.is_empty() {
-                    String::new()
+                    ""
                 } else {
-                    format!(" · search: {}", app.search_query)
-                }
+                    " · search: "
+                },
+                app.search_query
             ))),
         area,
         &mut state,
     );
+}
+
+fn wrap_text(text: &str, width: usize) -> Vec<String> {
+    let width = width.max(1);
+    let mut lines = Vec::new();
+    let mut line = String::new();
+    for word in text.split_whitespace() {
+        let word_len = word.chars().count();
+        if !line.is_empty() && line.chars().count() + 1 + word_len > width {
+            lines.push(std::mem::take(&mut line));
+        }
+        if word_len > width {
+            let mut chunk = String::new();
+            for character in word.chars() {
+                if chunk.chars().count() == width {
+                    if !line.is_empty() {
+                        lines.push(std::mem::take(&mut line));
+                    }
+                    lines.push(std::mem::take(&mut chunk));
+                }
+                chunk.push(character);
+            }
+            if !chunk.is_empty() {
+                line.push_str(&chunk);
+            }
+        } else {
+            if !line.is_empty() {
+                line.push(' ');
+            }
+            line.push_str(word);
+        }
+    }
+    if !line.is_empty() {
+        lines.push(line);
+    }
+    lines
 }
 
 fn render_match_center(frame: &mut Frame<'_>, app: &App, area: Rect) {
@@ -574,7 +691,7 @@ fn render_scoreboard(frame: &mut Frame<'_>, fixture: &Fixture, app: &App, area: 
     let (state, color) = match fixture.status {
         MatchStatus::Live { .. } => ("LIVE", GREEN),
         MatchStatus::HalfTime => ("HALF-TIME", GREEN),
-        MatchStatus::Scheduled => ("UPCOMING", BLUE),
+        MatchStatus::Scheduled => ("UPCOMING", FIELD),
         MatchStatus::FullTime => ("FULL-TIME", MUTED),
         MatchStatus::Delayed(_) => ("DELAYED", AMBER),
     };
@@ -631,7 +748,7 @@ fn render_events(frame: &mut Frame<'_>, fixture: &Fixture, area: Rect) {
                 MatchEventKind::Goal => ("GOAL", GREEN),
                 MatchEventKind::YellowCard => ("YELLOW", AMBER),
                 MatchEventKind::RedCard => ("RED", RED),
-                MatchEventKind::Substitution => ("SUB", BLUE),
+                MatchEventKind::Substitution => ("SUB", FIELD),
             };
             lines.push(Line::from(vec![
                 Span::styled(format!("{:>5} ", event.minute), Style::default().fg(MUTED)),
@@ -656,8 +773,8 @@ fn render_lineups(frame: &mut Frame<'_>, fixture: &Fixture, area: Rect) {
         "LINEUPS · v events",
         Style::default().fg(TEXT).add_modifier(Modifier::BOLD),
     ))];
-    add_team_lineup(&mut lines, &fixture.home.code, &fixture.home_lineup);
-    add_team_lineup(&mut lines, &fixture.away.code, &fixture.away_lineup);
+    add_team_lineup(&mut lines, &fixture.home.name, &fixture.home_lineup);
+    add_team_lineup(&mut lines, &fixture.away.name, &fixture.away_lineup);
     if fixture.home_lineup.is_empty() && fixture.away_lineup.is_empty() {
         lines.push(Line::from(Span::styled(
             "Lineups not supplied for this match or plan.",
@@ -678,7 +795,7 @@ fn add_team_lineup<'a>(lines: &mut Vec<Line<'a>>, code: &str, players: &[LineupP
     }
     lines.push(Line::from(Span::styled(
         code.to_owned(),
-        Style::default().fg(BLUE).add_modifier(Modifier::BOLD),
+        Style::default().fg(FIELD).add_modifier(Modifier::BOLD),
     )));
     for player in players.iter().take(18) {
         let shirt = player
@@ -700,7 +817,7 @@ fn add_team_lineup<'a>(lines: &mut Vec<Line<'a>>, code: &str, players: &[LineupP
 
 fn render_stats(frame: &mut Frame<'_>, fixture: &Fixture, area: Rect) {
     let mut lines = vec![Line::from(Span::styled(
-        format!("{}  —  {}", fixture.home.code, fixture.away.code),
+        format!("{}  —  {}", fixture.home.name, fixture.away.name),
         Style::default().fg(TEXT).add_modifier(Modifier::BOLD),
     ))];
     if fixture.statistics.is_empty() {
@@ -740,18 +857,24 @@ fn render_match_footer(frame: &mut Frame<'_>, app: &App, fixture: &Fixture, area
     let source = if app.is_demo_mode() {
         "Mock data"
     } else {
-        "football-data.org"
+        &app.data_source
     };
     let text = format!(
         "{} · {} vs {} · {source}",
         app.freshness.label(),
-        fixture.home.code,
-        fixture.away.code,
+        fixture.home.name,
+        fixture.away.name,
     );
     let stream_status = app.stream_resolution(fixture).message();
     let mut lines = vec![
         Line::from(text),
-        Line::from(Span::styled(stream_status, Style::default().fg(BLUE))),
+        Line::from(Span::styled(stream_status, Style::default().fg(FIELD))),
+        Line::from(format!(
+            "Commentary preference: {} · availability not reported",
+            app.preferences
+                .commentary_language
+                .map_or("None".to_owned(), |language| language.label().to_owned())
+        )),
     ];
     if let Some(message) = &app.stream_message {
         lines.push(Line::from(Span::styled(
@@ -775,7 +898,7 @@ fn render_match_footer(frame: &mut Frame<'_>, app: &App, fixture: &Fixture, area
             .block(
                 Block::default()
                     .borders(Borders::ALL)
-                    .style(Style::default().bg(PANEL)),
+                    .border_style(Style::default().fg(BORDER)),
             )
             .wrap(Wrap { trim: true }),
         area,
@@ -793,13 +916,13 @@ fn render_compact(frame: &mut Frame<'_>, app: &App, area: Rect) {
             Style::default().fg(MUTED),
         )),
     ];
-    for fixture in app.visible_fixtures().into_iter().take(5) {
-        lines.push(fixture_line(
-            app,
-            fixture,
-            app.selected_fixture()
-                .is_some_and(|selected| selected.id == fixture.id),
-        ));
+    let visible = app.visible_fixtures();
+    let widths = team_name_widths(&visible);
+    for fixture in visible.into_iter().take(5) {
+        let selected = app
+            .selected_fixture()
+            .is_some_and(|selected| selected.id == fixture.id);
+        lines.push(fixture_line(app, fixture, selected, widths));
     }
     lines.push(Line::from(Span::styled(
         "Resize wider for full view · ? help · q quit",
@@ -810,7 +933,7 @@ fn render_compact(frame: &mut Frame<'_>, app: &App, area: Rect) {
             .block(
                 Block::default()
                     .borders(Borders::ALL)
-                    .style(Style::default().bg(PANEL)),
+                    .border_style(Style::default().fg(BORDER)),
             )
             .wrap(Wrap { trim: true }),
         area,
@@ -830,17 +953,17 @@ fn render_match_compact(frame: &mut Frame<'_>, fixture: &Fixture, app: &App, are
             app.fixture_status_label(fixture)
         )),
         Line::from(Span::styled(
-            format!(
-                "{} {} - {} {}",
-                fixture.home.code,
-                score_part(fixture.score.home),
-                score_part(fixture.score.away),
-                fixture.away.code
-            ),
+            fixture_score_text(fixture),
             Style::default().fg(TEXT).add_modifier(Modifier::BOLD),
         )),
         Line::from(app.freshness.label()),
         Line::from(stream_status),
+        Line::from(format!(
+            "Commentary preference: {} · tracks not reported",
+            app.preferences
+                .commentary_language
+                .map_or("None".to_owned(), |language| language.label().to_owned())
+        )),
         app.stream_message
             .as_deref()
             .map(Line::from)
@@ -852,7 +975,7 @@ fn render_match_compact(frame: &mut Frame<'_>, fixture: &Fixture, app: &App, are
             .block(
                 Block::default()
                     .borders(Borders::ALL)
-                    .style(Style::default().bg(PANEL)),
+                    .border_style(Style::default().fg(BORDER)),
             )
             .wrap(Wrap { trim: true }),
         area,
@@ -862,13 +985,13 @@ fn render_match_compact(frame: &mut Frame<'_>, fixture: &Fixture, app: &App, are
 fn render_footer(frame: &mut Frame<'_>, app: &App, area: Rect) {
     let actions = match app.screen {
         Screen::Home | Screen::Fixtures => {
-            "↑↓ Select  Enter Match  / Search  l Live  o Following  ? Help  q Quit"
+            "↑↓ Select  Enter Match  c League  s Status  l Live  o Followed  [ ] Date"
         }
         Screen::MatchCenter => "Esc Back  v Events  b Provider  m Reminder  / Search  ? Help",
     };
     frame.render_widget(
         Paragraph::new(actions)
-            .style(Style::default().fg(MUTED).bg(BG))
+            .style(Style::default().fg(MUTED))
             .alignment(Alignment::Center),
         area,
     );
@@ -885,16 +1008,19 @@ fn render_help(frame: &mut Frame<'_>, area: Rect) {
         Line::from(""),
         Line::from("↑ / ↓ or j / k  Select · Enter open match · Esc Home"),
         Line::from("h / 1 Home · f / 2 Fixtures"),
-        Line::from("c / t Cycle competition / team · [ / ] Change date"),
+        Line::from("c League catalog · t Cycle team · s Status · [ / ] Change date"),
         Line::from("/ Search · l Live-only · o Followed-only"),
         Line::from("y / Y Follow home / away team · C Follow competition"),
         Line::from("z Toggle local / UTC time · m Toggle kickoff reminder"),
+        Line::from(
+            "g Cycle commentary-language preference in match center (not a confirmed track)",
+        ),
         Line::from("v Events / lineups · b Provider page · r Refresh"),
         Line::from("d Demo states · ? Help · q Quit"),
         Line::from("Mouse wheel Select · click Open selected match"),
         Line::from(""),
         Line::from(Span::styled(
-            "Live access requires a football-data.org token in FOOTBALL_DATA_TOKEN.",
+            "OpenLigaDB is default; FOOTBALL_DATA_TOKEN selects football-data.org. Set SPORTUI_DATA_PROVIDER=demo for mock fixtures.",
             Style::default().fg(MUTED),
         )),
         Line::from(Span::styled(
@@ -908,11 +1034,76 @@ fn render_help(frame: &mut Frame<'_>, area: Rect) {
                 Block::default()
                     .title(" HELP ")
                     .borders(Borders::ALL)
-                    .border_style(Style::default().fg(GREEN))
-                    .style(Style::default().bg(PANEL)),
+                    .border_style(Style::default().fg(GREEN)),
             )
             .wrap(Wrap { trim: true }),
         popup,
+    );
+}
+
+fn render_competitions(frame: &mut Frame<'_>, app: &App, area: Rect) {
+    let popup = centered_rect(76, 78, area);
+    frame.render_widget(Clear, popup);
+    if app.competitions.is_empty() {
+        let message = if app.competition_catalog_loading {
+            "Loading provider competition catalog…"
+        } else if let Some(error) = &app.competition_catalog_error {
+            error
+        } else {
+            "Provider returned no available competitions."
+        };
+        frame.render_widget(
+            Paragraph::new(message)
+                .style(Style::default().fg(MUTED))
+                .wrap(Wrap { trim: true })
+                .block(
+                    Block::default()
+                        .title(" LEAGUES · ESC CLOSE ")
+                        .borders(Borders::ALL)
+                        .border_style(Style::default().fg(GREEN)),
+                ),
+            popup,
+        );
+        return;
+    }
+    let default_option = if app.data_source.starts_with("OpenLigaDB") {
+        "Configured default league"
+    } else {
+        "All competitions"
+    };
+    let options = std::iter::once(default_option.to_owned())
+        .chain(app.competitions.iter().map(|competition| {
+            if competition.country == "Unknown" {
+                format!(
+                    "{} ({})",
+                    competition.name,
+                    competition.code.as_deref().unwrap_or("—")
+                )
+            } else {
+                format!(
+                    "{} · {} ({})",
+                    competition.name,
+                    competition.country,
+                    competition.code.as_deref().unwrap_or("—")
+                )
+            }
+        }))
+        .map(ListItem::new)
+        .collect::<Vec<_>>();
+    let mut state = ListState::default();
+    state.select(Some(app.competition_picker_index));
+    frame.render_stateful_widget(
+        List::new(options)
+            .highlight_style(Style::default().fg(GREEN).add_modifier(Modifier::BOLD))
+            .highlight_symbol("› ")
+            .block(
+                Block::default()
+                    .title(" LEAGUES · ↑↓ SELECT · ENTER APPLY · ESC CANCEL ")
+                    .borders(Borders::ALL)
+                    .border_style(Style::default().fg(GREEN)),
+            ),
+        popup,
+        &mut state,
     );
 }
 
@@ -926,7 +1117,7 @@ fn render_search(frame: &mut Frame<'_>, app: &App, area: Rect) {
                 Style::default().fg(GREEN).add_modifier(Modifier::BOLD),
             )),
             Line::from(vec![
-                Span::styled("> ", Style::default().fg(BLUE)),
+                Span::styled("> ", Style::default().fg(FIELD)),
                 Span::raw(app.search_input.clone()),
                 Span::styled("▏", Style::default().fg(GREEN)),
             ]),
@@ -939,8 +1130,7 @@ fn render_search(frame: &mut Frame<'_>, app: &App, area: Rect) {
             Block::default()
                 .title(" SEARCH ")
                 .borders(Borders::ALL)
-                .border_style(Style::default().fg(GREEN))
-                .style(Style::default().bg(PANEL)),
+                .border_style(Style::default().fg(GREEN)),
         ),
         popup,
     );
@@ -969,8 +1159,7 @@ fn render_reminder(frame: &mut Frame<'_>, app: &App, area: Rect) {
         .block(
             Block::default()
                 .borders(Borders::ALL)
-                .border_style(Style::default().fg(GREEN))
-                .style(Style::default().bg(PANEL)),
+                .border_style(Style::default().fg(GREEN)),
         )
         .wrap(Wrap { trim: true }),
         popup,
@@ -981,11 +1170,10 @@ fn panel(title: impl Into<String>) -> Block<'static> {
     Block::default()
         .title(Span::styled(
             format!(" {} ", title.into()),
-            Style::default().fg(BLUE).add_modifier(Modifier::BOLD),
+            Style::default().fg(FIELD).add_modifier(Modifier::BOLD),
         ))
         .borders(Borders::ALL)
-        .border_style(Style::default().fg(Color::Rgb(45, 59, 78)))
-        .style(Style::default().bg(PANEL))
+        .border_style(Style::default().fg(BORDER))
 }
 
 fn centered_rect(percent_x: u16, percent_y: u16, area: Rect) -> Rect {
@@ -1005,4 +1193,47 @@ fn centered_rect(percent_x: u16, percent_y: u16, area: Rect) -> Rect {
             Constraint::Percentage((100 - percent_x) / 2),
         ])
         .split(vertical[1])[1]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fixture_rows_show_full_team_names() {
+        let app = App::default();
+        let fixtures = app.visible_fixtures();
+        let widths = team_name_widths(&fixtures);
+        let lines: Vec<String> = fixtures
+            .iter()
+            .take(2)
+            .enumerate()
+            .map(|(index, fixture)| {
+                fixture_line(&app, fixture, index == 0, widths)
+                    .spans
+                    .iter()
+                    .map(|span| span.content.as_ref())
+                    .collect()
+            })
+            .collect();
+
+        for (line, fixture) in lines.iter().zip(fixtures.iter().take(2)) {
+            assert!(line.contains(&fixture.home.name));
+            assert!(line.contains(&fixture.away.name));
+        }
+        assert_eq!(
+            lines[0].chars().position(|ch| ch == '│'),
+            lines[1].chars().position(|ch| ch == '│'),
+            "fixture metadata columns stay aligned"
+        );
+    }
+
+    #[test]
+    fn narrow_fixture_text_wraps_without_dropping_team_names() {
+        let text = "Manchester United - Real Sociedad";
+        let lines = wrap_text(text, 12);
+
+        assert!(lines.iter().all(|line| line.chars().count() <= 12));
+        assert!(lines.join(" ").contains(text));
+    }
 }

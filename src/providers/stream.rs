@@ -27,8 +27,10 @@ impl<'a> StreamResolution<'a> {
 
     pub fn message(self) -> &'static str {
         match self {
-            Self::Available { .. } => "Configured provider page · press b to open",
-            Self::Unavailable => "No stream available for this match",
+            Self::Available { .. } => {
+                "Provider page configured · commentary selection stays in its player"
+            }
+            Self::Unavailable => "No viewing provider configured · score-only mode",
         }
     }
 }

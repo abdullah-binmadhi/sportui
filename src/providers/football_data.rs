@@ -33,7 +33,6 @@ impl Error for RateLimitError {}
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ProviderCheck {
     Available,
-    NetworkReachable,
     AccessDenied,
     RateLimited,
     HttpError(StatusCode),
@@ -56,9 +55,6 @@ impl ProviderCheck {
     pub fn message(self) -> String {
         match self {
             Self::Available => "Provider API reachable; credentials accepted.".to_owned(),
-            Self::NetworkReachable => {
-                "Provider API endpoint reachable; authentication was not checked.".to_owned()
-            }
             Self::AccessDenied => {
                 "Provider API reachable, but token or subscription access was rejected.".to_owned()
             }
@@ -150,6 +146,53 @@ impl FootballDataClient {
         Ok(fixtures)
     }
 
+    pub async fn competitions(&self) -> Result<Vec<Competition>> {
+        let response = self
+            .client
+            .get(format!("{API_BASE}/competitions"))
+            .send()
+            .await
+            .context("requesting football-data.org competitions")?;
+        if response.status() == StatusCode::TOO_MANY_REQUESTS {
+            let retry_after = response
+                .headers()
+                .get(reqwest::header::RETRY_AFTER)
+                .and_then(|value| value.to_str().ok())
+                .and_then(|value| value.parse::<u64>().ok())
+                .unwrap_or(60);
+            return Err(RateLimitError {
+                retry_after: Duration::from_secs(retry_after),
+            }
+            .into());
+        }
+        if !response.status().is_success() {
+            let status = response.status();
+            return Err(anyhow!(
+                "football-data.org competitions returned HTTP {status}; check token access and subscription coverage"
+            ));
+        }
+
+        let response: CompetitionList = response
+            .json()
+            .await
+            .context("decoding football-data.org competitions")?;
+        let mut competitions: Vec<Competition> = response
+            .competitions
+            .into_iter()
+            .map(|competition| Competition {
+                id: competition.id,
+                code: competition.code,
+                name: competition.name,
+                country: competition
+                    .area
+                    .map(|area| area.name)
+                    .unwrap_or_else(|| "Unknown".to_owned()),
+            })
+            .collect();
+        competitions.sort_by(|left, right| left.name.cmp(&right.name));
+        Ok(competitions)
+    }
+
     pub async fn diagnose(&self) -> ProviderCheck {
         let response = self
             .client
@@ -160,27 +203,6 @@ impl FootballDataClient {
 
         match response {
             Ok(response) => ProviderCheck::from_status(response.status()),
-            Err(_) => ProviderCheck::NetworkError,
-        }
-    }
-
-    pub async fn diagnose_network_without_token() -> ProviderCheck {
-        let client = match Client::builder()
-            .timeout(Duration::from_secs(10))
-            .redirect(reqwest::redirect::Policy::none())
-            .build()
-        {
-            Ok(client) => client,
-            Err(_) => return ProviderCheck::NetworkError,
-        };
-        match client
-            .get(format!("{API_BASE}/matches"))
-            .query(&[("date", chrono::Utc::now().date_naive().to_string())])
-            .send()
-            .await
-        {
-            // Any HTTP response confirms DNS, TLS, and the provider endpoint are reachable.
-            Ok(_) => ProviderCheck::NetworkReachable,
             Err(_) => ProviderCheck::NetworkError,
         }
     }
@@ -195,6 +217,21 @@ fn token_header_value(token: &str) -> Result<reqwest::header::HeaderValue> {
 struct MatchList {
     #[serde(default)]
     matches: Vec<ApiMatch>,
+}
+
+#[derive(Deserialize)]
+struct CompetitionList {
+    #[serde(default)]
+    competitions: Vec<ApiCompetitionEntry>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ApiCompetitionEntry {
+    id: u32,
+    code: Option<String>,
+    name: String,
+    area: Option<ApiArea>,
 }
 
 #[derive(Deserialize)]
@@ -558,6 +595,30 @@ mod tests {
     use super::*;
 
     #[test]
+    fn competition_catalog_decodes_account_competitions_and_areas() {
+        let response: CompetitionList = serde_json::from_str(
+            r#"{
+              "competitions": [
+                {"id": 2021, "code": "PL", "name": "Premier League", "area": {"name": "England"}},
+                {"id": 2014, "name": "La Liga"}
+              ]
+            }"#,
+        )
+        .expect("catalog JSON");
+        let first = &response.competitions[0];
+        let second = &response.competitions[1];
+
+        assert_eq!(first.id, 2021);
+        assert_eq!(first.code.as_deref(), Some("PL"));
+        assert_eq!(
+            first.area.as_ref().map(|area| area.name.as_str()),
+            Some("England")
+        );
+        assert!(second.code.is_none());
+        assert!(second.area.is_none());
+    }
+
+    #[test]
     fn normalizes_live_match_events_lineups_and_statistics() {
         let response: MatchList = serde_json::from_str(
             r#"{
@@ -668,7 +729,6 @@ mod tests {
     fn provider_check_messages_do_not_contain_response_bodies_or_credentials() {
         let checks = [
             (ProviderCheck::Available, "reachable"),
-            (ProviderCheck::NetworkReachable, "reachable"),
             (ProviderCheck::AccessDenied, "rejected"),
             (ProviderCheck::RateLimited, "rate limit"),
             (

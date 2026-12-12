@@ -1,8 +1,9 @@
 # SportUI
 
-A keyboard-first football matchday TUI. Live scores use the football-data.org
-v4 API when configured; without a token, SportUI starts with clearly marked
-illustrative mock fixtures. No broadcaster is connected.
+A keyboard-first football matchday TUI. SportUI automatically uses
+football-data.org v4 when its token is configured; otherwise it uses
+OpenLigaDB's community Bundesliga data. Select demo fixtures explicitly with
+`SPORTUI_DATA_PROVIDER=demo`. No broadcaster is connected.
 
 ## Install and run
 
@@ -27,15 +28,20 @@ cargo run -- --diagnose
 
 Diagnostics check provider configuration/connectivity, configured page URL
 syntax, the platform browser launcher, and whether `mpv` is on `PATH`. With a
-token configured, the provider check makes one authenticated request for
-today's matches and may count against the account quota. Without a token, it
-makes an unauthenticated connectivity check. `mpv` is optional and its
-availability is diagnostic only; SportUI does not invoke it or play video.
+football-data.org token configured, the provider check makes one authenticated
+request and may count against the account quota. The app also requests the
+provider's competition catalog at startup, in addition to fixture requests.
+OpenLigaDB diagnostics checks
+the configured league and fetches today's fixtures (including an initial
+season request). `mpv` is optional and its availability is diagnostic only;
+SportUI does not invoke it or play video.
 
-## Live data configuration
+## Data provider configuration
 
-Create your own football-data.org token, review the current plan, coverage,
-quota, attribution, caching, and usage terms, then set it in the environment:
+With no settings, SportUI uses OpenLigaDB. If `FOOTBALL_DATA_TOKEN` is present,
+football-data.org is selected automatically. Create your own token, review its
+current plan, coverage, quota, attribution, caching, and usage terms, then set
+it in the environment:
 
 ```sh
 export FOOTBALL_DATA_TOKEN='your-token'
@@ -49,6 +55,18 @@ $env:FOOTBALL_DATA_TOKEN = 'your-token'
 cargo run
 ```
 
+To explicitly select it:
+
+```sh
+export SPORTUI_DATA_PROVIDER=football-data
+```
+
+The football-data.org adapter requests all matches for the selected date and
+lists competitions exposed by its catalog endpoint for your account plan. Use
+`c` in SportUI to filter the fixture list to one catalog entry. Its free plan
+may have limited competitions and delayed scores, while live-score access
+depends on the current plan.
+
 The token is read from the process environment only; it is not written to the
 SQLite cache or printed by diagnostics. Do not paste it into issue reports,
 screenshots, shell history, or source control. Use your operating system's
@@ -56,10 +74,36 @@ secret/environment management for persistent configuration. SportUI identifies
 football-data.org as the data source in the UI. No permission to redistribute
 provider data is implied; verify the terms for your own plan and use.
 
-SportUI queries the selected UTC date, polls at a conservative one-minute
-interval, and caches normalized fixtures in the operating system's per-user
-application data directory. Network failures retain the last successful
-snapshot and mark it as cached rather than fresh.
+To select OpenLigaDB explicitly, or override its default first Bundesliga
+(`bl1`) and current season:
+
+```sh
+export SPORTUI_DATA_PROVIDER=openligadb
+export OPENLIGADB_LEAGUE=bl1
+export OPENLIGADB_SEASON=2026
+cargo run
+```
+
+OpenLigaDB is community-maintained and its data is published under ODbL 1.0.
+Review its current usage terms and attribution/share-alike obligations before
+redistribution. The adapter reloads the configured season at startup and every
+six hours to discover schedule changes, and checks the selected matchday's
+last-change timestamp before refetching that matchday.
+SportUI loads the available OpenLigaDB competition catalog for the configured
+season; use `c` to select a league for the current run. The default league and
+season are `bl1` and the current season start year. Set `OPENLIGADB_LEAGUE` or
+`OPENLIGADB_SEASON` to change those startup defaults. A selected league is not
+persisted between runs.
+OpenLigaDB does not provide a confirmed live-match state in this adapter, so an
+unfinished match after kickoff is shown as `STATUS UNKNOWN`, not `LIVE`.
+Use `SPORTUI_DATA_PROVIDER=demo` if you want the illustrative fixtures instead.
+
+SportUI caches normalized fixtures separately by provider, selected league,
+season, and date; provider-ID-based preferences are isolated by configured
+provider. Data is stored in the operating system's per-user application data
+directory. Network failures retain the last
+successful snapshot for that source and mark it as cached rather than fresh.
+Providers are never silently merged.
 
 ## Optional broadcaster handoff
 
@@ -71,7 +115,12 @@ export SPORTUI_STREAM_URL_12345='https://official-broadcaster.example/match'
 ```
 
 In the match center, press `b` to open that configured page in your system
-browser. Without a configured link, SportUI reports that video is unavailable.
+browser. Without a configured link, SportUI stays in score-only mode and says
+that no viewing provider is configured. Press `g` in the match center to cycle
+an optional Arabic, English, or Spanish commentary preference; this is only a
+preference, not evidence that a track exists. When a provider page is opened,
+commentary selection remains in that provider's player. SportUI currently has
+no media-availability or commentary-track metadata integration.
 Only HTTP(S) pages without embedded credentials are accepted. Do not put
 secrets in URLs. Configuration errors and diagnostics hide URL values. SportUI
 does not verify broadcast rights, supply video, scrape pages, extract streams,
@@ -89,13 +138,15 @@ SportUI at kickoff while that fixture date is loaded.
 - `↑` / `↓` or `j` / `k`: select a match
 - `Enter`: open the match center; `Esc`: return
 - `h` / `1`: Home; `f` / `2`: Fixtures
-- `c` / `t`: cycle competition / team filters
+- `c`: open the provider competition catalog; `t`: cycle team filters
+- `s`: cycle All / Live / Scheduled / Finished / Other status filters
 - `[` / `]`: previous / next UTC date
 - `/`: search teams and competitions; Enter applies, Esc cancels
 - `y` / `Y`: follow or unfollow the selected home / away team
 - `C`: follow or unfollow the selected competition
 - `o`: toggle followed-only fixtures; `l`: toggle live-only fixtures
 - `z`: toggle local / UTC kickoff times
+- `g` (match center): cycle commentary-language preference (Arabic, English, Spanish, none)
 - `m`: set or remove a reminder for a scheduled match
 - `v`: switch between match events and lineups
 - `b`: open the configured official provider page in the system browser
@@ -106,7 +157,8 @@ SportUI at kickoff while that fixture date is loaded.
 
 ## Troubleshooting and platform notes
 
-- **Demo fixtures appear:** set `FOOTBALL_DATA_TOKEN`, then run
+- **Demo fixtures appear:** select `SPORTUI_DATA_PROVIDER=openligadb`, or unset
+  `SPORTUI_DATA_PROVIDER` to restore automatic provider selection, then run
   `cargo run -- --diagnose`. Demo fixtures are illustrative, not live data.
 - **Token rejected / HTTP 401 or 403:** verify the token and that its current
   provider plan allows the requested endpoint and date.

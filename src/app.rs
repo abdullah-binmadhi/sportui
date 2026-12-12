@@ -12,10 +12,10 @@ use tokio::sync::mpsc;
 use crate::{
     domain::{DataFreshness, Fixture, MatchStatus, today_utc},
     mock,
-    providers::football_data::FootballDataClient,
     providers::stream::{EnvironmentStreamProvider, StreamProvider, StreamResolution},
+    providers::{DataProvider, FOOTBALL_DATA_CACHE_KEY},
     service::{self, DataCommand, DataUpdate},
-    storage::{DisplayTimezone, FixtureCache, Preferences, PreferencesStore},
+    storage::{CommentaryLanguage, DisplayTimezone, FixtureCache, Preferences, PreferencesStore},
     ui,
 };
 
@@ -31,6 +31,49 @@ pub enum Overlay {
     Help,
     Search,
     Reminder,
+    Competitions,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum MatchFilter {
+    #[default]
+    All,
+    Live,
+    Scheduled,
+    Finished,
+    Other,
+}
+
+impl MatchFilter {
+    fn next(self) -> Self {
+        match self {
+            Self::All => Self::Live,
+            Self::Live => Self::Scheduled,
+            Self::Scheduled => Self::Finished,
+            Self::Finished => Self::Other,
+            Self::Other => Self::All,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::All => "All statuses",
+            Self::Live => "Live",
+            Self::Scheduled => "Scheduled",
+            Self::Finished => "Finished",
+            Self::Other => "Other status",
+        }
+    }
+
+    fn matches(self, fixture: &Fixture) -> bool {
+        match self {
+            Self::All => true,
+            Self::Live => fixture.is_live(),
+            Self::Scheduled => matches!(fixture.status, MatchStatus::Scheduled),
+            Self::Finished => matches!(fixture.status, MatchStatus::FullTime),
+            Self::Other => matches!(fixture.status, MatchStatus::Delayed(_)),
+        }
+    }
 }
 
 pub struct App {
@@ -40,6 +83,7 @@ pub struct App {
     pub overlay: Option<Overlay>,
     pub freshness: DataFreshness,
     pub current_date: NaiveDate,
+    pub data_source: String,
     pub last_updated: Option<chrono::DateTime<chrono::Utc>>,
     pub provider_message: Option<String>,
     pub stream_message: Option<String>,
@@ -47,9 +91,15 @@ pub struct App {
     pub reminder_alert: Option<String>,
     pub search_input: String,
     pub search_query: String,
+    pub competitions: Vec<crate::domain::Competition>,
+    pub competition_catalog_loading: bool,
+    pub competition_catalog_error: Option<String>,
     pub preferences: Preferences,
     pub competition_filter: Option<u32>,
     pub team_filter: Option<u32>,
+    pub match_filter: MatchFilter,
+    pub competition_picker_index: usize,
+    competition_selection_requires_fetch: bool,
     pub show_lineups: bool,
     pub should_quit: bool,
     demo_mode: bool,
@@ -67,6 +117,7 @@ impl Default for App {
             overlay: None,
             freshness: DataFreshness::Demo,
             current_date: today_utc(),
+            data_source: "football-data.org v4".to_owned(),
             last_updated: None,
             provider_message: None,
             stream_message: None,
@@ -74,9 +125,26 @@ impl Default for App {
             reminder_alert: None,
             search_input: String::new(),
             search_query: String::new(),
+            competitions: mock::fixtures()
+                .into_iter()
+                .map(|fixture| fixture.competition)
+                .fold(Vec::new(), |mut competitions, competition| {
+                    if !competitions
+                        .iter()
+                        .any(|entry: &crate::domain::Competition| entry.id == competition.id)
+                    {
+                        competitions.push(competition);
+                    }
+                    competitions
+                }),
+            competition_catalog_loading: false,
+            competition_catalog_error: None,
             preferences: Preferences::default(),
             competition_filter: None,
             team_filter: None,
+            match_filter: MatchFilter::All,
+            competition_picker_index: 0,
+            competition_selection_requires_fetch: false,
             show_lineups: false,
             should_quit: false,
             demo_mode: true,
@@ -89,13 +157,23 @@ impl Default for App {
 
 impl App {
     pub async fn run(mut self, terminal: &mut ratatui::DefaultTerminal) -> Result<()> {
-        let client = FootballDataClient::from_env()?;
+        let provider = DataProvider::from_env()?;
         self.stream_provider = EnvironmentStreamProvider::from_env()?;
-        let preferences = PreferencesStore::new()?;
+        let data_source_id = provider
+            .as_ref()
+            .map(DataProvider::cache_key)
+            .unwrap_or_else(|| FOOTBALL_DATA_CACHE_KEY.to_owned());
+        let preferences = PreferencesStore::new(&data_source_id)?;
         self.preferences = preferences.load().await?;
-        self.demo_mode = client.is_none();
-        if client.is_some() {
+        self.demo_mode = provider.is_none();
+        self.competition_selection_requires_fetch = provider
+            .as_ref()
+            .is_some_and(DataProvider::competition_selection_requires_fetch);
+        if let Some(provider) = provider.as_ref() {
+            self.data_source = provider.source_label();
             self.fixtures.clear();
+            self.competitions.clear();
+            self.competition_catalog_loading = true;
             self.freshness = DataFreshness::Loading;
         }
 
@@ -120,7 +198,7 @@ impl App {
         });
         let initial_date = self.current_date;
         tokio::spawn(service::run(
-            client,
+            provider,
             cache,
             initial_date,
             command_receiver,
@@ -184,6 +262,10 @@ impl App {
                     self.reminder_alert = None;
                     return;
                 }
+                if self.overlay == Some(Overlay::Competitions) {
+                    self.handle_competition_key(key.code, commands);
+                    return;
+                }
 
                 match key.code {
                     KeyCode::Esc => self.screen = Screen::Home,
@@ -197,8 +279,13 @@ impl App {
                     KeyCode::Char('f') | KeyCode::Char('2') => self.screen = Screen::Fixtures,
                     KeyCode::Char('r') => self.refresh(commands),
                     KeyCode::Char('d') if self.demo_mode => self.cycle_demo_state(),
-                    KeyCode::Char('c') => self.cycle_competition(),
+                    KeyCode::Char('c') => self.open_competition_picker(),
                     KeyCode::Char('t') => self.cycle_team(),
+                    KeyCode::Char('s') => {
+                        self.match_filter = self.match_filter.next();
+                        self.selected = 0;
+                        self.stream_message = None;
+                    }
                     KeyCode::Char('[') => self.change_date(-1, commands),
                     KeyCode::Char(']') => self.change_date(1, commands),
                     KeyCode::Char('v') => self.show_lineups = !self.show_lineups,
@@ -220,6 +307,23 @@ impl App {
                             DisplayTimezone::Local => DisplayTimezone::Utc,
                             DisplayTimezone::Utc => DisplayTimezone::Local,
                         };
+                        self.save_preferences(preferences);
+                    }
+                    KeyCode::Char('g') if self.screen == Screen::MatchCenter => {
+                        self.preferences.commentary_language = self
+                            .preferences
+                            .commentary_language
+                            .and_then(CommentaryLanguage::next)
+                            .or_else(|| {
+                                self.preferences
+                                    .commentary_language
+                                    .is_none()
+                                    .then_some(CommentaryLanguage::Arabic)
+                            });
+                        self.preference_message = Some(
+                            "Commentary preference updated; available tracks are not confirmed."
+                                .to_owned(),
+                        );
                         self.save_preferences(preferences);
                     }
                     KeyCode::Char('m') => self.toggle_reminder(preferences),
@@ -270,6 +374,17 @@ impl App {
                 self.selected = 0;
                 self.retain_valid_filters();
             }
+            DataUpdate::Competitions(competitions) => {
+                self.competitions = competitions;
+                self.competition_catalog_loading = false;
+                self.competition_catalog_error = None;
+                self.retain_valid_filters();
+            }
+            DataUpdate::CompetitionsFailed(message) => {
+                self.competition_catalog_loading = false;
+                self.competition_catalog_error = Some(message.clone());
+                self.provider_message = Some(message);
+            }
             DataUpdate::Failed { date, message } if date == self.current_date => {
                 if self.has_provider_data {
                     self.freshness = DataFreshness::Cached;
@@ -281,6 +396,21 @@ impl App {
             }
             DataUpdate::Demo { date } if date == self.current_date => {
                 self.fixtures = mock::fixtures_on(date);
+                self.competitions = self
+                    .fixtures
+                    .iter()
+                    .map(|fixture| fixture.competition.clone())
+                    .fold(Vec::new(), |mut competitions, competition| {
+                        if !competitions
+                            .iter()
+                            .any(|entry: &crate::domain::Competition| entry.id == competition.id)
+                        {
+                            competitions.push(competition);
+                        }
+                        competitions
+                    });
+                self.competition_catalog_loading = false;
+                self.competition_catalog_error = None;
                 self.freshness = DataFreshness::Demo;
                 self.provider_message = None;
                 self.demo_mode = true;
@@ -450,7 +580,6 @@ impl App {
         self.fixtures.clear();
         self.last_updated = None;
         self.has_provider_data = false;
-        self.competition_filter = None;
         self.team_filter = None;
         self.freshness = DataFreshness::Loading;
         self.provider_message = None;
@@ -483,21 +612,49 @@ impl App {
         };
     }
 
-    fn cycle_competition(&mut self) {
+    fn open_competition_picker(&mut self) {
         self.stream_message = None;
-        let mut competitions: Vec<_> = self
-            .fixtures
-            .iter()
-            .map(|fixture| (fixture.competition.id, fixture.competition.name.clone()))
-            .collect();
-        competitions.sort_by(|left, right| left.1.cmp(&right.1));
-        competitions.dedup_by_key(|competition| competition.0);
-        self.competition_filter = next_filter(
-            competitions.iter().map(|(id, _)| *id).collect(),
-            self.competition_filter,
-        );
-        self.team_filter = None;
-        self.selected = 0;
+        self.competition_picker_index = self
+            .competition_filter
+            .and_then(|id| {
+                self.competitions
+                    .iter()
+                    .position(|competition| competition.id == id)
+                    .map(|index| index + 1)
+            })
+            .unwrap_or_default();
+        self.overlay = Some(Overlay::Competitions);
+    }
+
+    fn handle_competition_key(&mut self, key: KeyCode, commands: &mpsc::Sender<DataCommand>) {
+        let option_count = self.competitions.len() + 1;
+        match key {
+            KeyCode::Esc => self.overlay = None,
+            KeyCode::Up | KeyCode::Char('k') => {
+                self.competition_picker_index = self.competition_picker_index.saturating_sub(1);
+            }
+            KeyCode::Down | KeyCode::Char('j') => {
+                self.competition_picker_index =
+                    (self.competition_picker_index + 1).min(option_count.saturating_sub(1));
+            }
+            KeyCode::Enter => {
+                let competition_id = self
+                    .competition_picker_index
+                    .checked_sub(1)
+                    .and_then(|index| self.competitions.get(index))
+                    .map(|competition| competition.id);
+                self.competition_filter = competition_id;
+                self.team_filter = None;
+                self.selected = 0;
+                self.overlay = None;
+                if self.competition_selection_requires_fetch {
+                    self.freshness = DataFreshness::Loading;
+                    self.provider_message = None;
+                    self.send_command(commands, DataCommand::SelectCompetition(competition_id));
+                }
+            }
+            _ => {}
+        }
     }
 
     fn cycle_team(&mut self) {
@@ -524,9 +681,9 @@ impl App {
 
     fn retain_valid_filters(&mut self) {
         let competitions: Vec<u32> = self
-            .fixtures
+            .competitions
             .iter()
-            .map(|fixture| fixture.competition.id)
+            .map(|competition| competition.id)
             .collect();
         if self
             .competition_filter
@@ -555,6 +712,7 @@ impl App {
                         .team_filter
                         .is_none_or(|id| fixture.home.id == id || fixture.away.id == id)
                     && (!self.preferences.live_only || fixture.is_live())
+                    && self.match_filter.matches(fixture)
                     && (!self.preferences.followed_only || self.is_followed(fixture))
                     && (query.is_empty()
                         || fixture.home.name.to_lowercase().contains(&query)
@@ -661,9 +819,9 @@ impl App {
             return;
         };
         self.stream_message = match crate::playback::open_official_page(&url) {
-            Ok(()) => {
-                Some("Requested opening the provider page in your system browser.".to_owned())
-            }
+            Ok(()) => Some(
+                "Opened provider page; choose commentary in its player if available.".to_owned(),
+            ),
             Err(error) => Some(format!("Could not open provider page: {error:#}")),
         };
     }
@@ -737,16 +895,49 @@ mod tests {
     }
 
     #[test]
-    fn competition_and_team_filters_can_be_cycled() {
-        let mut app = App::default();
-        app.cycle_competition();
-        assert!(app.competition_filter.is_some());
+    fn competition_picker_selects_provider_catalog_entry() {
+        let mut app = App {
+            competition_selection_requires_fetch: true,
+            ..App::default()
+        };
+        let expected = app.competitions[1].id;
+        app.open_competition_picker();
+        app.competition_picker_index = 2;
+        let (commands, mut receiver) = mpsc::channel(1);
+        app.handle_competition_key(KeyCode::Enter, &commands);
+
+        assert_eq!(app.competition_filter, Some(expected));
         assert!(
             app.visible_fixtures()
                 .iter()
-                .all(|fixture| { Some(fixture.competition.id) == app.competition_filter })
+                .all(|fixture| fixture.competition.id == expected)
+        );
+        assert!(matches!(
+            receiver.try_recv().expect("competition command"),
+            DataCommand::SelectCompetition(Some(id)) if id == expected
+        ));
+    }
+
+    #[test]
+    fn team_filter_and_match_status_filter_compose() {
+        let mut app = App {
+            match_filter: MatchFilter::Live,
+            ..App::default()
+        };
+        assert!(!app.visible_fixtures().is_empty());
+        assert!(
+            app.visible_fixtures()
+                .iter()
+                .all(|fixture| fixture.is_live())
         );
 
+        app.match_filter = MatchFilter::Finished;
+        assert!(!app.visible_fixtures().is_empty());
+        assert!(
+            app.visible_fixtures()
+                .iter()
+                .all(|fixture| matches!(fixture.status, MatchStatus::FullTime))
+        );
         app.cycle_team();
         assert!(app.team_filter.is_some());
         assert!(app.visible_fixtures().iter().all(|fixture| {
@@ -813,8 +1004,47 @@ mod tests {
         assert!(
             app.stream_message
                 .as_deref()
-                .is_some_and(|message| message.starts_with("No stream available"))
+                .is_some_and(|message| message.starts_with("No viewing provider configured"))
         );
+    }
+
+    #[test]
+    fn commentary_preference_cycles_without_claiming_track_availability() {
+        let mut app = App {
+            screen: Screen::MatchCenter,
+            ..App::default()
+        };
+        let (commands, _) = mpsc::channel(1);
+        let (preferences, mut saved_preferences) = mpsc::channel(1);
+
+        for expected in [
+            Some(CommentaryLanguage::Arabic),
+            Some(CommentaryLanguage::English),
+            Some(CommentaryLanguage::Spanish),
+            None,
+        ] {
+            app.handle_event(
+                Event::Key(crossterm::event::KeyEvent::new(
+                    KeyCode::Char('g'),
+                    KeyModifiers::NONE,
+                )),
+                &commands,
+                &preferences,
+            );
+            assert_eq!(app.preferences.commentary_language, expected);
+            assert!(
+                app.preference_message
+                    .as_deref()
+                    .is_some_and(|message| message.contains("not confirmed"))
+            );
+            assert_eq!(
+                saved_preferences
+                    .try_recv()
+                    .expect("preference is queued for persistence")
+                    .commentary_language,
+                expected
+            );
+        }
     }
 
     #[test]

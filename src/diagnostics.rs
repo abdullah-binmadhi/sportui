@@ -4,33 +4,27 @@ use anyhow::Result;
 
 use crate::{
     playback::browser_command,
-    providers::{football_data::FootballDataClient, stream::EnvironmentStreamProvider},
+    providers::{DataProvider, stream::EnvironmentStreamProvider},
 };
 
 pub async fn run() -> Result<()> {
     println!("SportUI diagnostics");
     println!("Credentials and configured URLs are never printed.");
 
-    match env::var_os("FOOTBALL_DATA_TOKEN") {
-        None => {
-            println!("football-data.org token: not configured (demo fixtures only)");
-            let check = FootballDataClient::diagnose_network_without_token().await;
-            println!("Provider network: {}", check.message());
+    match DataProvider::from_env() {
+        Ok(Some(provider)) => {
+            println!("Data provider: {}", provider.source_label());
+            println!("Provider check: {}", provider.diagnose().await);
         }
-        Some(token) if token.to_str().is_none_or(|value| value.trim().is_empty()) => {
-            println!("football-data.org token: invalid (empty or non-Unicode value)");
+        Ok(None) => {
+            println!("Data provider: demo fixtures (SPORTUI_DATA_PROVIDER=demo)");
         }
-        Some(_) => match FootballDataClient::from_env() {
-            Ok(Some(client)) => {
+        Err(_) => {
+            println!("Data provider: invalid configuration (values hidden)");
+            if env::var_os("FOOTBALL_DATA_TOKEN").is_some() {
                 println!("football-data.org token: configured (value hidden)");
-                let check = client.diagnose().await;
-                println!("Provider check: {}", check.message());
             }
-            Ok(None) => unreachable!("token presence was checked above"),
-            Err(_) => println!(
-                "football-data.org token: invalid configuration (value hidden; check token format)"
-            ),
-        },
+        }
     }
 
     match EnvironmentStreamProvider::from_env() {
