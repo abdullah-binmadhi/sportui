@@ -10,6 +10,9 @@ section.
 - Print release channel, commit, build date, and target with `sportui --version`.
 - Add per-user installers, verified update downloads, and a searchable Settings
   hub with persisted matchday defaults.
+- Add official provider-page links and an explicit viewing-region preference;
+  show match availability only when an event listing is verified, current,
+  and region-matched.
 
 ## [0.1.0]
 

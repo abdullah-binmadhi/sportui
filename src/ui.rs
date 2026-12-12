@@ -42,6 +42,7 @@ pub fn render(frame: &mut Frame<'_>, app: &App) {
     match app.overlay {
         Some(Overlay::Help) => render_help(frame, frame.area()),
         Some(Overlay::Search) => render_search(frame, app, frame.area()),
+        Some(Overlay::WatchOptions) => render_watch_options(frame, app, frame.area()),
         Some(Overlay::Reminder) => render_reminder(frame, app, frame.area()),
         Some(Overlay::Competitions) => render_competitions(frame, app, frame.area()),
         Some(Overlay::Updates) => render_updates(frame, app, frame.area()),
@@ -1127,7 +1128,7 @@ fn render_footer(frame: &mut Frame<'_>, app: &App, area: Rect) {
                 "↑↓ Select · Enter Match · c League · s Status · [ ] Date · S Settings · U Updates"
             }
             Screen::MatchCenter => {
-                "Esc Back · v Events · b Provider · m Reminder · S Settings · ? Help"
+                "Esc Back · v Events · w Watch options · b Configured page · m Reminder · ? Help"
             }
         }
     };
@@ -1157,7 +1158,9 @@ fn render_help(frame: &mut Frame<'_>, area: Rect) {
         Line::from(
             "g Cycle commentary-language preference in match center (not a confirmed track)",
         ),
-        Line::from("v Events / lineups · b Provider page · r Refresh"),
+        Line::from(
+            "v Events / lineups · w Official watch options · b Configured provider page · r Refresh",
+        ),
         Line::from(
             "S Settings · U Update settings · u Check selected release channel · W What's New",
         ),
@@ -1186,6 +1189,177 @@ fn render_help(frame: &mut Frame<'_>, area: Rect) {
             )
             .wrap(Wrap { trim: true }),
         popup,
+    );
+}
+
+fn render_watch_options(frame: &mut Frame<'_>, app: &App, area: Rect) {
+    let popup = centered_rect(82, 78, area);
+    frame.render_widget(Clear, popup);
+
+    let providers = crate::providers::viewing::catalog();
+    let region = app
+        .preferences
+        .viewing_region
+        .as_deref()
+        .unwrap_or("Not selected");
+    let match_title = app
+        .selected_fixture()
+        .map(|fixture| format!("{} vs {}", fixture.home.name, fixture.away.name))
+        .unwrap_or_else(|| "No match selected".to_owned());
+    let region_text = if app.watch_region_editing {
+        format!("{}_", app.watch_region_input)
+    } else {
+        region.to_owned()
+    };
+    let rows = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([
+            Constraint::Length(3),
+            Constraint::Min(5),
+            Constraint::Length(10),
+            Constraint::Length(3),
+        ])
+        .split(popup);
+
+    frame.render_widget(
+        Paragraph::new(vec![
+            Line::from(Span::styled(
+                format!("Match: {match_title}"),
+                Style::default().fg(TEXT).add_modifier(Modifier::BOLD),
+            )),
+            Line::from(format!("Region: {region_text}")),
+        ])
+        .block(panel("WATCH OPTIONS · official pages · no SportUI API key")),
+        rows[0],
+    );
+
+    let items = providers
+        .iter()
+        .map(|provider| {
+            ListItem::new(format!(
+                "{} · {} · {}",
+                provider.display_name,
+                provider.event_availability.label(),
+                provider.access_model.label()
+            ))
+        })
+        .collect::<Vec<_>>();
+    let mut state = ListState::default();
+    if !providers.is_empty() {
+        state.select(Some(app.watch_provider_index.min(providers.len() - 1)));
+    }
+    frame.render_stateful_widget(
+        List::new(items)
+            .highlight_style(Style::default().fg(GREEN).add_modifier(Modifier::BOLD))
+            .highlight_symbol("› ")
+            .block(panel(
+                "PROVIDER PAGES · match availability is not confirmed",
+            )),
+        rows[1],
+        &mut state,
+    );
+
+    let selected = providers.get(app.watch_provider_index);
+    let detail = selected
+        .map(|provider| {
+            let availability = app
+                .selected_fixture()
+                .map(|fixture| {
+                    crate::providers::viewing::resolve_availability(
+                        crate::providers::viewing::availability_records(),
+                        provider.id,
+                        fixture,
+                        app.preferences.viewing_region.as_deref(),
+                        Utc::now(),
+                    )
+                })
+                .unwrap_or(crate::providers::viewing::AvailabilityStatus::NoListing);
+            let territory_status = if provider.territories.is_empty() {
+                "No territories verified".to_owned()
+            } else if let Some(region) = app.preferences.viewing_region.as_deref() {
+                if provider.territories.contains(&region) {
+                    format!("Listed territory: {region}; event availability still unverified")
+                } else {
+                    format!("Not listed for selected territory: {region}")
+                }
+            } else {
+                "Choose a region to check this provider's listed territories".to_owned()
+            };
+            let competition_status = if provider.competitions.is_empty() {
+                "No competition coverage verified"
+            } else {
+                "Competition coverage is curated"
+            };
+            let listing = availability.listing();
+            let access_model = listing
+                .map(|listing| listing.access_model)
+                .unwrap_or(provider.access_model);
+            let account_status = listing.and_then(|listing| listing.account_required);
+            let account_label = match account_status {
+                Some(true) => " · account required",
+                Some(false) => " · no account required",
+                None => "",
+            };
+            let listing_evidence = listing
+                .map(|listing| {
+                    let mut details = format!(
+                        "Verified {} · expires {}\nEvidence: {}",
+                        listing.verified_at.format("%Y-%m-%d"),
+                        listing.expires_at.format("%Y-%m-%d"),
+                        listing.evidence_url
+                    );
+                    if let Some(terms_url) = &listing.terms_url {
+                        details.push_str("\nTerms: ");
+                        details.push_str(terms_url);
+                    }
+                    details
+                })
+                .unwrap_or_else(|| {
+                    let review_status =
+                        if crate::providers::viewing::provider_page_review_expired(
+                            provider,
+                            Utc::now().date_naive(),
+                        ) {
+                            "review expired"
+                        } else {
+                            "review current"
+                        };
+                    format!(
+                        "Provider page reviewed {} · review due {} ({review_status})",
+                        provider.last_verified_at, provider.review_expires_at
+                    )
+                });
+            format!(
+                "{}\nEvent: {} · Access: {}{} · Playback: browser only\n{territory_status} · {competition_status}\n{listing_evidence}\nNo match-specific stream is played by SportUI.",
+                provider.display_name,
+                availability.label(),
+                access_model.label(),
+                account_label
+            )
+        })
+        .unwrap_or_else(|| "No curated official provider pages.".to_owned());
+    frame.render_widget(
+        Paragraph::new(detail)
+            .block(panel("SELECTED PROVIDER"))
+            .wrap(Wrap { trim: true }),
+        rows[2],
+    );
+
+    let mut actions = if app.watch_region_editing {
+        "Type 2-letter country code · Enter Save · Esc Cancel".to_owned()
+    } else {
+        "Enter Open page · r Set region · ↑↓ Select · Esc Close".to_owned()
+    };
+    if let Some(message) = &app.watch_message {
+        actions.push_str(" · ");
+        actions.push_str(message);
+    }
+    frame.render_widget(
+        Paragraph::new(actions)
+            .style(Style::default().fg(MUTED))
+            .wrap(Wrap { trim: true })
+            .block(panel("")),
+        rows[3],
     );
 }
 
@@ -1744,6 +1918,20 @@ mod tests {
         assert!(text.contains("Finished"));
         assert!(text.contains("Reset filters"));
         assert!(text.contains("Set API_FOOTBALL_KEY"));
+    }
+
+    #[test]
+    fn watch_options_disclose_unverified_match_and_access_availability() {
+        let mut app = App::default();
+        app.overlay = Some(Overlay::WatchOptions);
+
+        let text = render_text(&app);
+        assert!(text.contains("UEFA.tv"));
+        assert!(text.contains("OneFootball"));
+        assert!(text.contains("Access unknown"));
+        assert!(text.contains("No territories verified"));
+        assert!(text.contains("Region not selected"));
+        assert!(text.contains("No match-specific stream is played by SportUI"));
     }
 
     #[test]

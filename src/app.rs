@@ -34,6 +34,7 @@ pub enum Screen {
 pub enum Overlay {
     Help,
     Search,
+    WatchOptions,
     Reminder,
     Competitions,
     Updates,
@@ -109,6 +110,10 @@ pub struct App {
     pub reminder_alert: Option<String>,
     pub search_input: String,
     pub search_query: String,
+    pub watch_provider_index: usize,
+    pub watch_region_editing: bool,
+    pub watch_region_input: String,
+    pub watch_message: Option<String>,
     pub competitions: Vec<crate::domain::Competition>,
     pub competition_catalog_loading: bool,
     pub competition_catalog_error: Option<String>,
@@ -159,6 +164,10 @@ impl Default for App {
             reminder_alert: None,
             search_input: String::new(),
             search_query: String::new(),
+            watch_provider_index: 0,
+            watch_region_editing: false,
+            watch_region_input: String::new(),
+            watch_message: None,
             competitions: mock::fixtures()
                 .into_iter()
                 .map(|fixture| fixture.competition)
@@ -245,6 +254,7 @@ impl App {
         let provider = DataProvider::from_env()?;
         let live_provider = crate::providers::api_football::ApiFootballClient::from_env()?;
         self.stream_provider = EnvironmentStreamProvider::from_env()?;
+        crate::providers::viewing::validate_catalog()?;
         let data_source_id = provider
             .as_ref()
             .map(DataProvider::cache_key)
@@ -437,6 +447,10 @@ impl App {
                     self.handle_search_key(key.code);
                     return;
                 }
+                if self.overlay == Some(Overlay::WatchOptions) {
+                    self.handle_watch_options_key(key.code, preferences);
+                    return;
+                }
                 if self.overlay == Some(Overlay::Reminder) {
                     self.overlay = None;
                     self.reminder_alert = None;
@@ -548,6 +562,9 @@ impl App {
                     KeyCode::Char('m') => self.toggle_reminder(preferences),
                     KeyCode::Char('b') if self.screen == Screen::MatchCenter => {
                         self.open_stream_page();
+                    }
+                    KeyCode::Char('w') if self.screen == Screen::MatchCenter => {
+                        self.open_watch_options();
                     }
                     KeyCode::Up | KeyCode::Char('k') => self.move_selection(-1),
                     KeyCode::Down | KeyCode::Char('j') => self.move_selection(1),
@@ -732,6 +749,135 @@ impl App {
             }
             _ => {}
         }
+    }
+
+    fn handle_watch_options_key(&mut self, key: KeyCode, preferences: &mpsc::Sender<Preferences>) {
+        if self.watch_region_editing {
+            match key {
+                KeyCode::Esc => {
+                    self.watch_region_editing = false;
+                    self.watch_region_input =
+                        self.preferences.viewing_region.clone().unwrap_or_default();
+                }
+                KeyCode::Backspace => {
+                    self.watch_region_input.pop();
+                    self.watch_message = None;
+                }
+                KeyCode::Enter => {
+                    if self.watch_region_input.is_empty() {
+                        self.preferences.viewing_region = None;
+                        self.watch_message =
+                            Some("Region cleared; event availability remains unverified.".into());
+                    } else if self.watch_region_input.len() == 2
+                        && self
+                            .watch_region_input
+                            .bytes()
+                            .all(|byte| byte.is_ascii_uppercase())
+                    {
+                        self.preferences.viewing_region = Some(self.watch_region_input.clone());
+                        self.watch_message = Some(format!(
+                            "Region set to {}; event and access availability remain unverified.",
+                            self.watch_region_input
+                        ));
+                    } else {
+                        self.watch_message =
+                            Some("Enter a two-letter ISO country code, such as GB or US.".into());
+                        return;
+                    }
+                    self.watch_region_editing = false;
+                    self.save_preferences(preferences);
+                }
+                KeyCode::Char(character)
+                    if character.is_ascii_alphabetic() && self.watch_region_input.len() < 2 =>
+                {
+                    self.watch_region_input.push(character.to_ascii_uppercase());
+                    self.watch_message = None;
+                }
+                _ => {}
+            }
+            return;
+        }
+
+        match key {
+            KeyCode::Esc => self.overlay = None,
+            KeyCode::Up | KeyCode::Char('k') => {
+                self.watch_provider_index = self.watch_provider_index.saturating_sub(1);
+            }
+            KeyCode::Down | KeyCode::Char('j') => {
+                self.watch_provider_index = (self.watch_provider_index + 1)
+                    .min(crate::providers::viewing::catalog().len().saturating_sub(1));
+            }
+            KeyCode::Char('r') => {
+                self.watch_region_input =
+                    self.preferences.viewing_region.clone().unwrap_or_default();
+                self.watch_region_editing = true;
+                self.watch_message = None;
+            }
+            KeyCode::Enter => self.open_catalog_page(),
+            _ => {}
+        }
+    }
+
+    fn open_watch_options(&mut self) {
+        self.watch_provider_index = 0;
+        self.watch_message = None;
+        self.overlay = Some(Overlay::WatchOptions);
+    }
+
+    fn open_catalog_page(&mut self) {
+        let Some(provider) = crate::providers::viewing::catalog().get(self.watch_provider_index)
+        else {
+            self.watch_message = Some("No official provider page is listed.".into());
+            return;
+        };
+        let availability = self
+            .selected_fixture()
+            .map(|fixture| {
+                crate::providers::viewing::resolve_availability(
+                    crate::providers::viewing::availability_records(),
+                    provider.id,
+                    fixture,
+                    self.preferences.viewing_region.as_deref(),
+                    chrono::Utc::now(),
+                )
+            })
+            .unwrap_or(crate::providers::viewing::AvailabilityStatus::NoListing);
+        let event_listing = match availability {
+            crate::providers::viewing::AvailabilityStatus::ConfirmedEvent(listing)
+            | crate::providers::viewing::AvailabilityStatus::ProviderPage(listing) => Some(listing),
+            _ => None,
+        };
+        let target = if let Some(listing) = event_listing {
+            crate::providers::viewing::validate_listing(listing, provider)
+                .and_then(|()| reqwest::Url::parse(&listing.event_page_url).map_err(Into::into))
+        } else {
+            provider.page_url()
+        };
+        let url = match target {
+            Ok(url) => url,
+            Err(error) => {
+                self.watch_message = Some(format!("Invalid provider catalog entry: {error:#}"));
+                return;
+            }
+        };
+        self.watch_message = match crate::playback::open_official_page(&url) {
+            Ok(()) => {
+                let destination = if event_listing.is_some() {
+                    "verified event page"
+                } else {
+                    "official provider homepage"
+                };
+                Some(format!(
+                    "Opened {} {destination}. Availability state: {}. Check provider terms before viewing.",
+                    provider.display_name,
+                    availability.label()
+                ))
+            }
+            Err(error) => Some(format!(
+                "Could not open {}: {error:#}",
+                provider.display_name
+            )),
+        };
     }
 
     pub fn settings_matches(&self) -> Vec<usize> {
@@ -1998,6 +2144,73 @@ mod tests {
                 .as_deref()
                 .is_some_and(|message| message.starts_with("No viewing provider configured"))
         );
+    }
+
+    #[test]
+    fn watch_options_accept_and_persist_an_explicit_region_code() {
+        let mut app = App {
+            screen: Screen::MatchCenter,
+            ..App::default()
+        };
+        let (commands, _) = mpsc::channel(1);
+        let (preferences, mut saved_preferences) = mpsc::channel(1);
+        let (release_checks, _) = mpsc::channel(1);
+        let (install_events, _) = mpsc::unbounded_channel();
+
+        app.handle_event(
+            Event::Key(crossterm::event::KeyEvent::new(
+                KeyCode::Char('w'),
+                KeyModifiers::NONE,
+            )),
+            &commands,
+            &preferences,
+            &release_checks,
+            &install_events,
+        );
+        assert_eq!(app.overlay, Some(Overlay::WatchOptions));
+
+        app.handle_watch_options_key(KeyCode::Char('r'), &preferences);
+        app.handle_watch_options_key(KeyCode::Char('g'), &preferences);
+        app.handle_watch_options_key(KeyCode::Char('b'), &preferences);
+        app.handle_watch_options_key(KeyCode::Enter, &preferences);
+
+        assert_eq!(app.preferences.viewing_region.as_deref(), Some("GB"));
+        assert!(
+            app.watch_message
+                .as_deref()
+                .is_some_and(|message| message.contains("remain unverified"))
+        );
+        assert_eq!(
+            saved_preferences
+                .try_recv()
+                .expect("region change is queued for persistence")
+                .viewing_region
+                .as_deref(),
+            Some("GB")
+        );
+    }
+
+    #[test]
+    fn watch_options_reject_invalid_region_and_keep_region_unset() {
+        let mut app = App {
+            overlay: Some(Overlay::WatchOptions),
+            watch_region_editing: true,
+            ..App::default()
+        };
+        let (preferences, mut saved_preferences) = mpsc::channel(1);
+
+        app.handle_watch_options_key(KeyCode::Char('1'), &preferences);
+        app.handle_watch_options_key(KeyCode::Char('b'), &preferences);
+        app.handle_watch_options_key(KeyCode::Enter, &preferences);
+
+        assert_eq!(app.preferences.viewing_region, None);
+        assert!(saved_preferences.try_recv().is_err());
+        assert!(
+            app.watch_message
+                .as_deref()
+                .is_some_and(|message| message.contains("two-letter ISO country code"))
+        );
+        assert!(app.watch_region_editing);
     }
 
     #[test]

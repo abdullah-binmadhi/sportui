@@ -103,6 +103,7 @@ pub struct Preferences {
     pub default_team: Option<u32>,
     pub default_date: Option<String>,
     pub default_status_filter: String,
+    pub viewing_region: Option<String>,
     pub compact_display: bool,
     pub setup_dismissed: bool,
     #[serde(skip_serializing)]
@@ -122,12 +123,13 @@ pub struct Preferences {
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
-struct GlobalUpdatePreferences {
+struct GlobalAppPreferences {
     update_channel: UpdateChannel,
     update_mode: UpdateMode,
     update_check_on_startup: bool,
     update_last_checked: Option<String>,
     update_last_error: Option<String>,
+    viewing_region: Option<String>,
     app_state_version: u8,
     pending_welcome: bool,
     latest_release_notes: Option<String>,
@@ -135,7 +137,7 @@ struct GlobalUpdatePreferences {
     skipped_update_channel: Option<UpdateChannel>,
 }
 
-impl From<&Preferences> for GlobalUpdatePreferences {
+impl From<&Preferences> for GlobalAppPreferences {
     fn from(preferences: &Preferences) -> Self {
         Self {
             update_channel: preferences.update_channel,
@@ -143,6 +145,7 @@ impl From<&Preferences> for GlobalUpdatePreferences {
             update_check_on_startup: preferences.update_check_on_startup,
             update_last_checked: preferences.update_last_checked.clone(),
             update_last_error: preferences.update_last_error.clone(),
+            viewing_region: preferences.viewing_region.clone(),
             app_state_version: 1,
             pending_welcome: preferences.pending_welcome,
             latest_release_notes: preferences.latest_release_notes.clone(),
@@ -152,13 +155,14 @@ impl From<&Preferences> for GlobalUpdatePreferences {
     }
 }
 
-impl GlobalUpdatePreferences {
+impl GlobalAppPreferences {
     fn apply(self, preferences: &mut Preferences) {
         preferences.update_channel = self.update_channel;
         preferences.update_mode = self.update_mode;
         preferences.update_check_on_startup = self.update_check_on_startup;
         preferences.update_last_checked = self.update_last_checked;
         preferences.update_last_error = self.update_last_error;
+        preferences.viewing_region = self.viewing_region;
         if self.app_state_version >= 1 {
             preferences.pending_welcome = self.pending_welcome;
             preferences.latest_release_notes = self.latest_release_notes;
@@ -182,6 +186,7 @@ impl Default for Preferences {
             default_team: None,
             default_date: None,
             default_status_filter: "all".to_owned(),
+            viewing_region: None,
             compact_display: false,
             setup_dismissed: false,
             pending_welcome: false,
@@ -342,7 +347,7 @@ fn load_preferences(path: &Path, source_id: &str) -> Result<Preferences> {
         .optional()
         .context("reading global update preferences")?;
     if let Some(updates) = updates {
-        let updates: GlobalUpdatePreferences =
+        let updates: GlobalAppPreferences =
             serde_json::from_str(&updates).context("decoding global update preferences")?;
         updates.apply(&mut preferences);
     }
@@ -353,7 +358,7 @@ fn save_preferences(path: &Path, source_id: &str, preferences: Preferences) -> R
     let connection = open_database(path)?;
     let payload =
         serde_json::to_string(&preferences).context("encoding user preferences for SQLite")?;
-    let update_preferences = serde_json::to_string(&GlobalUpdatePreferences::from(&preferences))
+    let update_preferences = serde_json::to_string(&GlobalAppPreferences::from(&preferences))
         .context("encoding global update preferences for SQLite")?;
     connection
         .execute(
@@ -569,6 +574,7 @@ mod tests {
             default_team: Some(64),
             default_date: Some("2026-12-13".to_owned()),
             default_status_filter: "live".to_owned(),
+            viewing_region: Some("GB".to_owned()),
             compact_display: true,
             setup_dismissed: true,
             ..Preferences::default()
@@ -644,6 +650,7 @@ mod tests {
             .save(Preferences {
                 update_channel: UpdateChannel::Rolling,
                 update_mode: UpdateMode::AskBeforeInstall,
+                viewing_region: Some("GB".to_owned()),
                 ..Preferences::default()
             })
             .await
@@ -655,6 +662,7 @@ mod tests {
             community_preferences.update_mode,
             UpdateMode::AskBeforeInstall
         );
+        assert_eq!(community_preferences.viewing_region.as_deref(), Some("GB"));
         assert!(community_preferences.followed_teams.is_empty());
     }
 
