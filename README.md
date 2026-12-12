@@ -10,7 +10,90 @@ The investigation and phased plan for all-league live-match detection is in
 
 ## Install and run
 
-Install a Rust stable toolchain with Cargo, then build from this workspace:
+The release pipeline publishes prebuilt binaries on the
+[GitHub Releases page](https://github.com/abdullah-binmadhi/sportui/releases)
+for Linux x86_64, macOS Apple Silicon, and Windows x86_64. Stable releases use
+versioned `vMAJOR.MINOR.PATCH` tags; the `rolling` prerelease tracks successful
+builds from `main` and is intended for testers. Verify a downloaded asset with
+the `SHA256SUMS.txt` file attached to its release before running it. The
+installers below select only the matching platform binary and verify its
+SHA-256 digest before copying it into a per-user SportUI-owned directory.
+Stable is selected by default; rolling is opt-in. Re-running an installer
+upgrades only a copy previously marked as installed by that installer. It
+refuses to replace an existing command or unowned files; update package-manager
+installations with their package manager instead.
+
+Linux x86_64 with glibc (release binaries are built on Ubuntu 22.04; requires
+`curl`, Python 3, and `sha256sum`):
+
+```sh
+curl --fail --location --output install-linux.sh \
+  https://raw.githubusercontent.com/abdullah-binmadhi/sportui/main/scripts/install-linux.sh
+curl --fail --location --output install_marker.py \
+  https://raw.githubusercontent.com/abdullah-binmadhi/sportui/main/scripts/install_marker.py
+bash install-linux.sh
+# Testers can opt into rolling:
+bash install-linux.sh --channel rolling
+```
+
+The binary is installed under `~/.local/opt/sportui` with a command link in
+`~/.local/bin`; add that directory to `PATH` if needed. macOS Apple Silicon
+uses the corresponding installer (requires `curl`, Python 3, and `shasum`):
+
+```sh
+curl --fail --location --output install-macos.sh \
+  https://raw.githubusercontent.com/abdullah-binmadhi/sportui/main/scripts/install-macos.sh
+curl --fail --location --output install_marker.py \
+  https://raw.githubusercontent.com/abdullah-binmadhi/sportui/main/scripts/install_marker.py
+bash install-macos.sh
+# Optional rolling channel:
+bash install-macos.sh --channel rolling
+```
+
+macOS installs under `~/.local/opt/sportui` and links the command from
+`~/.local/bin`. Release binaries are not signed or notarized; do not bypass
+macOS security warnings. Windows x86_64 (PowerShell):
+
+```powershell
+Invoke-WebRequest -Uri https://raw.githubusercontent.com/abdullah-binmadhi/sportui/main/scripts/install-windows.ps1 -OutFile install-windows.ps1
+.\install-windows.ps1
+# Optional rolling channel:
+.\install-windows.ps1 -Channel rolling
+```
+
+Windows installs under `%LOCALAPPDATA%\Programs\SportUI`; add that directory
+to your user `PATH` or run `sportui-windows-x86_64.exe` directly. Close the app
+before upgrading. To uninstall an installer-managed copy, remove the
+`~/.local/opt/sportui` directory and `~/.local/bin/sportui` link on Linux/macOS,
+or `%LOCALAPPDATA%\Programs\SportUI` on Windows. The installer does not manage
+source builds or third-party package-manager installations.
+
+SportUI can discover releases from its update settings (`U`) or by pressing
+`u` for a manual check. Stable is the default channel; rolling is opt-in.
+Startup checks are asynchronous and can be disabled. Choose Off, Notify, or
+Ask before install. When a release is found, the update panel requires an
+explicit Enter confirmation before downloading. SportUI selects only its exact
+official GitHub Release asset for the current supported target, verifies the
+release SHA-256 manifest and executable format, stages beside the installed
+binary, and retains a rollback copy through the first restart. Downloads can
+be cancelled and failed attempts retried. Press `x` in Update Settings to skip
+the offered version for its channel; this is persisted and does not disable
+checks. Rolling builds are never installed automatically, even when selected
+as the channel.
+
+In-app updates are supported only for binaries installed by SportUI's
+per-user installers on Linux x86_64, macOS Apple Silicon, and Windows x86_64.
+Source builds and package-manager installations can discover releases, but
+must be updated using their original build or package manager. Restart is
+explicit; Windows uses a helper process to replace the running executable
+after it exits and restore the previous file if the new process fails its
+first-launch check. Current version/channel, last check, and errors appear in
+Update Settings. Release notes are shown after a successful restart and remain
+available with `W`. No update telemetry is sent. See
+[`RELEASE_OPERATIONS.md`](RELEASE_OPERATIONS.md) for staged rollout and recovery
+instructions.
+
+To build from source, install a Rust stable toolchain with Cargo:
 
 ```sh
 cargo build --release
@@ -18,8 +101,9 @@ cargo build --release
 ```
 
 On Windows, run `target\release\sportui.exe`. A terminal with keyboard input
-support is required. Native installers and prebuilt releases are not provided
-yet.
+support is required. `sportui --version` prints the package version and, for
+release binaries, the release channel, commit, build date, and platform target.
+Source builds report unavailable build metadata as unknown.
 
 Run setup diagnostics before first use:
 
@@ -127,10 +211,10 @@ redistribution. The adapter reloads the configured season at startup and every
 six hours to discover schedule changes, and checks the selected matchday's
 last-change timestamp before refetching that matchday.
 SportUI loads the available OpenLigaDB competition catalog for the configured
-season; use `c` to select a league for the current run. The default league and
-season are `bl1` and the current season start year. Set `OPENLIGADB_LEAGUE` or
-`OPENLIGADB_SEASON` to change those startup defaults. A selected league is not
-persisted between runs. Its picker includes catalog entries identified as
+season; use `c` to select a league. The selected competition is saved as the
+next launch default. The default league and season are `bl1` and the current
+season start year. Set `OPENLIGADB_LEAGUE` or `OPENLIGADB_SEASON` to change
+those startup defaults. Its picker includes catalog entries identified as
 football or women's football and omits other sports and test/friendly entries.
 OpenLigaDB does not provide a confirmed live-match state in this adapter, so an
 unfinished match after kickoff is shown as `STATUS UNKNOWN`, not `LIVE`.
@@ -169,9 +253,20 @@ configured pages open in the browser, and mpv is only checked by diagnostics.
 ## Matchday preferences
 
 Followed teams, competitions, kickoff reminders, timezone, and live/followed-only
-filters are stored in the per-user SQLite database. Search and fixture browsing
-are available across the currently selected date. Reminders alert inside
-SportUI at kickoff while that fixture date is loaded.
+filters are stored in the per-user SQLite database. The selected competition,
+date, team, and status filter are restored on the next launch. Press `S` for
+searchable Settings, including provider setup/status, update status, matchday
+defaults, timezone, and compact display. Choose **Reset filters** to clear
+competition, team, status, live-only, followed-only, and search filters without
+removing favorites or reminders. The Settings inspector reports only whether
+provider keys are configured; it never displays or stores their values.
+
+The Settings panel includes a concise first-run checklist for provider
+selection and credentials, cache freshness, account-wide live setup, and Help.
+Provider diagnostics remain on-demand (`sportui --diagnose`) because they can
+consume provider quota. Search and fixture browsing are available across the
+selected date. Reminders alert inside SportUI at kickoff while that fixture
+date is loaded.
 
 ## Controls
 
@@ -194,6 +289,8 @@ SportUI at kickoff while that fixture date is loaded.
 - `b`: open the configured official provider page in the system browser
 - `d`: cycle through demo freshness/error states (mock mode only)
 - `r`: refresh the selected date
+- `S`: searchable Settings; `U`: update settings; `u`: check releases
+- `W`: review latest release notes
 - `?`: help; `q`: quit
 - Mouse wheel selects a match; left click opens the selected match
 
@@ -214,11 +311,13 @@ SportUI at kickoff while that fixture date is loaded.
   `PATH`. A launcher being present does not guarantee a browser is configured.
 - **mpv is absent:** no action is required. It is not used by SportUI.
 
-The browser handoff is implemented for Linux, macOS, and Windows. Other
-platforms may run the score UI where Rust/Crossterm supports them, but the
-browser handoff is unsupported there. This is a source-build project today;
-platform installers, self-update, and an authorized video playback path are
-not implemented.
+The browser handoff and self-update helper are implemented for Linux x86_64,
+macOS Apple Silicon, and Windows x86_64 installer targets. Native updater
+smoke tests on those supported targets remain outstanding; this development
+host is Linux aarch64, which is outside the release matrix. Release binaries
+are unsigned and not notarized on macOS. Other platforms may run the score UI
+where Rust/Crossterm supports them, but browser handoff and automatic updates
+are unsupported there. An authorized video playback path is also out of scope.
 
 Match events, lineups, and statistics are displayed when the selected provider
 plan supplies them. The app remains useful without video; streams require a

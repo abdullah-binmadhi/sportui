@@ -15,8 +15,12 @@ use crate::{
     providers::stream::{EnvironmentStreamProvider, StreamProvider, StreamResolution},
     providers::{DataProvider, FOOTBALL_DATA_CACHE_KEY},
     service::{self, DataCommand, DataUpdate},
-    storage::{CommentaryLanguage, DisplayTimezone, FixtureCache, Preferences, PreferencesStore},
+    storage::{
+        CommentaryLanguage, DisplayTimezone, FixtureCache, Preferences, PreferencesStore,
+        UpdateMode,
+    },
     ui,
+    updates::{self, AvailableUpdate, InstallEvent, InstallState, UpdateCheckResult},
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -32,6 +36,10 @@ pub enum Overlay {
     Search,
     Reminder,
     Competitions,
+    Updates,
+    Settings,
+    Welcome,
+    FirstRun,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -62,6 +70,16 @@ impl MatchFilter {
             Self::Scheduled => "Scheduled",
             Self::Finished => "Finished",
             Self::Other => "Other status",
+        }
+    }
+
+    fn key(self) -> &'static str {
+        match self {
+            Self::All => "all",
+            Self::Live => "live",
+            Self::Scheduled => "scheduled",
+            Self::Finished => "finished",
+            Self::Other => "other",
         }
     }
 
@@ -100,6 +118,13 @@ pub struct App {
     pub live_feed_stale: bool,
     pub live_feed_message: Option<String>,
     pub preferences: Preferences,
+    pub update_available: Option<AvailableUpdate>,
+    pub update_check_pending: bool,
+    pub update_install_state: Option<updates::InstallState>,
+    pub update_progress: (usize, Option<usize>),
+    pub settings_query: String,
+    pub settings_index: usize,
+    update_check_generation: u64,
     pub competition_filter: Option<u32>,
     pub team_filter: Option<u32>,
     pub match_filter: MatchFilter,
@@ -110,6 +135,9 @@ pub struct App {
     live_feed_selected: bool,
     demo_mode: bool,
     has_provider_data: bool,
+    update_plan: Option<updates::InstallPlan>,
+    update_cancel: Option<tokio::sync::oneshot::Sender<()>>,
+    staged_update_cleanup: StagedUpdateCleanup,
     stream_provider: EnvironmentStreamProvider,
     fired_reminders: HashSet<u32>,
 }
@@ -153,6 +181,13 @@ impl Default for App {
                 "Set API_FOOTBALL_KEY to enable account-wide confirmed live fixtures.".to_owned(),
             ),
             preferences: Preferences::default(),
+            update_available: None,
+            update_check_pending: false,
+            update_install_state: None,
+            update_progress: (0, None),
+            settings_query: String::new(),
+            settings_index: 0,
+            update_check_generation: 0,
             competition_filter: None,
             team_filter: None,
             match_filter: MatchFilter::All,
@@ -163,8 +198,44 @@ impl Default for App {
             live_feed_selected: false,
             demo_mode: true,
             has_provider_data: false,
+            update_plan: None,
+            update_cancel: None,
+            staged_update_cleanup: StagedUpdateCleanup::default(),
             stream_provider: EnvironmentStreamProvider::default(),
             fired_reminders: HashSet::new(),
+        }
+    }
+}
+
+#[derive(Default)]
+struct StagedUpdateCleanup {
+    staged: Option<std::path::PathBuf>,
+    preserve: bool,
+}
+
+impl StagedUpdateCleanup {
+    fn track(&mut self, staged: std::path::PathBuf) {
+        self.cleanup();
+        self.staged = Some(staged);
+        self.preserve = false;
+    }
+
+    fn cleanup(&mut self) {
+        if let Some(staged) = self.staged.take() {
+            let _ = std::fs::remove_file(staged);
+        }
+    }
+
+    fn preserve_for_restart(&mut self) {
+        self.preserve = true;
+        self.staged = None;
+    }
+}
+
+impl Drop for StagedUpdateCleanup {
+    fn drop(&mut self) {
+        if !self.preserve {
+            self.cleanup();
         }
     }
 }
@@ -180,7 +251,37 @@ impl App {
             .unwrap_or_else(|| FOOTBALL_DATA_CACHE_KEY.to_owned());
         let preferences = PreferencesStore::new(&data_source_id)?;
         self.preferences = preferences.load().await?;
+        if let Some(date) = self
+            .preferences
+            .default_date
+            .as_deref()
+            .and_then(|date| NaiveDate::parse_from_str(date, "%Y-%m-%d").ok())
+        {
+            self.current_date = date;
+        }
+        self.competition_filter = self.preferences.default_competition;
+        self.team_filter = self.preferences.default_team;
+        self.match_filter = match self.preferences.default_status_filter.as_str() {
+            "live" => MatchFilter::Live,
+            "scheduled" => MatchFilter::Scheduled,
+            "finished" => MatchFilter::Finished,
+            "other" => MatchFilter::Other,
+            _ => MatchFilter::All,
+        };
+        if let Some(notes) = updates::acknowledge_pending_update() {
+            self.preferences.latest_release_notes = notes;
+            self.preferences.pending_welcome = true;
+            preferences.save(self.preferences.clone()).await?;
+        }
+        if self.preferences.pending_welcome {
+            self.overlay = Some(Overlay::Welcome);
+        } else if !self.preferences.setup_dismissed {
+            self.overlay = Some(Overlay::FirstRun);
+        }
         self.demo_mode = provider.is_none();
+        if self.demo_mode {
+            self.data_source = "Demo fixtures".to_owned();
+        }
         self.live_feed_enabled = live_provider.is_some();
         if self.live_feed_enabled {
             self.live_feed_message = Some(
@@ -202,6 +303,8 @@ impl App {
         let cache = FixtureCache::new()?;
         let (command_sender, command_receiver) = mpsc::channel(8);
         let (update_sender, mut update_receiver) = mpsc::channel(8);
+        let (release_check_sender, mut release_check_receiver) = mpsc::channel(2);
+        let (install_sender, mut install_receiver) = mpsc::unbounded_channel();
         let (preferences_sender, mut preferences_receiver) = mpsc::channel(16);
         let preferences_updates = update_sender.clone();
         let preferences_task = tokio::spawn(async move {
@@ -218,6 +321,11 @@ impl App {
                 None => Ok(()),
             }
         });
+        if self.preferences.update_check_on_startup
+            && self.preferences.update_mode != UpdateMode::Off
+        {
+            self.start_update_check(&release_check_sender);
+        }
         let initial_date = self.current_date;
         tokio::spawn(service::run(
             provider,
@@ -237,14 +345,30 @@ impl App {
             tokio::select! {
                 event = events.next() => {
                     match event {
-                        Some(Ok(event)) => self.handle_event(event, &command_sender, &preferences_sender),
+                        Some(Ok(event)) => self.handle_event(
+                            event,
+                            &command_sender,
+                            &preferences_sender,
+                            &release_check_sender,
+                            &install_sender,
+                        ),
                         Some(Err(error)) => return Err(error).context("reading terminal event"),
                         None => self.should_quit = true,
                     }
                 }
                 update = update_receiver.recv() => {
                     if let Some(update) = update {
-                        self.handle_update(update);
+                        self.handle_update(update, &preferences_sender);
+                    }
+                }
+                result = release_check_receiver.recv() => {
+                    if let Some(result) = result {
+                        self.handle_release_check(result, &preferences_sender);
+                    }
+                }
+                event = install_receiver.recv() => {
+                    if let Some(event) = event {
+                        self.handle_install_event(event);
                     }
                 }
                 _ = ticker.tick() => {
@@ -270,6 +394,8 @@ impl App {
         event: Event,
         commands: &mpsc::Sender<DataCommand>,
         preferences: &mpsc::Sender<Preferences>,
+        release_checks: &mpsc::Sender<UpdateCheckResult>,
+        install_events: &mpsc::UnboundedSender<InstallEvent>,
     ) {
         match event {
             Event::Key(key) if key.kind == KeyEventKind::Press => {
@@ -279,6 +405,32 @@ impl App {
                 }
                 if self.overlay == Some(Overlay::Help) {
                     self.overlay = None;
+                    return;
+                }
+                if self.overlay == Some(Overlay::Welcome) {
+                    self.preferences.pending_welcome = false;
+                    self.overlay = if self.preferences.setup_dismissed {
+                        None
+                    } else {
+                        Some(Overlay::FirstRun)
+                    };
+                    self.save_preferences(preferences);
+                    return;
+                }
+                if self.overlay == Some(Overlay::FirstRun) {
+                    if key.code == KeyCode::Char('?') {
+                        self.overlay = Some(Overlay::Help);
+                        return;
+                    }
+                    if key.code == KeyCode::Char('S') {
+                        self.preferences.setup_dismissed = true;
+                        self.overlay = Some(Overlay::Settings);
+                        self.save_preferences(preferences);
+                        return;
+                    }
+                    self.preferences.setup_dismissed = true;
+                    self.overlay = None;
+                    self.save_preferences(preferences);
                     return;
                 }
                 if self.overlay == Some(Overlay::Search) {
@@ -291,7 +443,20 @@ impl App {
                     return;
                 }
                 if self.overlay == Some(Overlay::Competitions) {
-                    self.handle_competition_key(key.code, commands);
+                    self.handle_competition_key(key.code, commands, preferences);
+                    return;
+                }
+                if self.overlay == Some(Overlay::Updates) {
+                    self.handle_update_settings_key(
+                        key.code,
+                        preferences,
+                        release_checks,
+                        install_events,
+                    );
+                    return;
+                }
+                if self.overlay == Some(Overlay::Settings) {
+                    self.handle_settings_key(key.code, commands, preferences, release_checks);
                     return;
                 }
 
@@ -305,10 +470,19 @@ impl App {
                     }
                     KeyCode::Char('q') => self.should_quit = true,
                     KeyCode::Char('?') => self.overlay = Some(Overlay::Help),
+                    KeyCode::Char('S') => {
+                        self.settings_query.clear();
+                        self.settings_index = 0;
+                        self.overlay = Some(Overlay::Settings);
+                    }
+                    KeyCode::Char('U') => self.overlay = Some(Overlay::Updates),
+                    KeyCode::Char('W') => self.overlay = Some(Overlay::Welcome),
+                    KeyCode::Char('u') => self.start_update_check(release_checks),
                     KeyCode::Char('/') => {
                         self.search_input = self.search_query.clone();
                         self.overlay = Some(Overlay::Search);
                     }
+
                     KeyCode::Char('h') | KeyCode::Char('1') => {
                         self.screen = Screen::Home;
                         self.live_feed_selected =
@@ -323,14 +497,16 @@ impl App {
                     KeyCode::Char('r') => self.refresh(commands),
                     KeyCode::Char('d') if self.demo_mode => self.cycle_demo_state(),
                     KeyCode::Char('c') => self.open_competition_picker(),
-                    KeyCode::Char('t') => self.cycle_team(),
+                    KeyCode::Char('t') => self.cycle_team(preferences),
                     KeyCode::Char('s') => {
                         self.match_filter = self.match_filter.next();
+                        self.preferences.default_status_filter = self.match_filter.key().to_owned();
                         self.selected = 0;
                         self.stream_message = None;
+                        self.save_preferences(preferences);
                     }
-                    KeyCode::Char('[') => self.change_date(-1, commands),
-                    KeyCode::Char(']') => self.change_date(1, commands),
+                    KeyCode::Char('[') => self.change_date(-1, commands, preferences),
+                    KeyCode::Char(']') => self.change_date(1, commands, preferences),
                     KeyCode::Char('v') => self.show_lineups = !self.show_lineups,
                     KeyCode::Char('l') => {
                         self.preferences.live_only = !self.preferences.live_only;
@@ -393,7 +569,329 @@ impl App {
         }
     }
 
-    fn handle_update(&mut self, update: DataUpdate) {
+    fn handle_update_settings_key(
+        &mut self,
+        key: KeyCode,
+        preferences: &mpsc::Sender<Preferences>,
+        release_checks: &mpsc::Sender<UpdateCheckResult>,
+        install_events: &mpsc::UnboundedSender<InstallEvent>,
+    ) {
+        match key {
+            KeyCode::Esc => {
+                if matches!(
+                    self.update_install_state,
+                    Some(InstallState::Downloading | InstallState::Verification)
+                ) && let Some(cancel) = self.update_cancel.take()
+                {
+                    let _ = cancel.send(());
+                }
+                self.discard_staged_update();
+                if self.update_install_state == Some(InstallState::RestartRequired) {
+                    self.update_install_state = None;
+                }
+                self.overlay = None;
+            }
+            KeyCode::Char('c') => {
+                self.preferences.update_channel = self.preferences.update_channel.next();
+                self.update_check_generation = self.update_check_generation.wrapping_add(1);
+                self.update_check_pending = false;
+                self.update_available = None;
+                self.preferences.update_last_checked = None;
+                self.preferences.update_last_error = None;
+                self.save_preferences(preferences);
+                if self.preferences.update_mode != UpdateMode::Off {
+                    self.start_update_check(release_checks);
+                }
+            }
+            KeyCode::Char('m') => {
+                self.preferences.update_mode = self.preferences.update_mode.next();
+                self.save_preferences(preferences);
+            }
+            KeyCode::Char('s') => {
+                self.preferences.update_check_on_startup =
+                    !self.preferences.update_check_on_startup;
+                self.save_preferences(preferences);
+            }
+            KeyCode::Char('u') => self.start_update_check(release_checks),
+            KeyCode::Char('x') => {
+                if let Some(update) = self.update_available.take() {
+                    if let Some(cancel) = self.update_cancel.take() {
+                        let _ = cancel.send(());
+                    }
+                    self.preferences.skipped_update_version = Some(update.version);
+                    self.preferences.skipped_update_channel = Some(update.channel);
+                    self.update_install_state = None;
+                    self.discard_staged_update();
+                    self.save_preferences(preferences);
+                }
+            }
+            KeyCode::Enter | KeyCode::Char('i') => self.begin_install(install_events),
+            KeyCode::Char('r') | KeyCode::Char('R') => {
+                if let Some(plan) = &self.update_plan {
+                    match updates::restart_with_update(plan) {
+                        Ok(()) => {
+                            self.staged_update_cleanup.preserve_for_restart();
+                            self.should_quit = true;
+                        }
+                        Err(error) => {
+                            self.update_install_state =
+                                Some(InstallState::Failed(format!("{error:#}")));
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn begin_install(&mut self, install_events: &mpsc::UnboundedSender<InstallEvent>) {
+        if self.update_install_state == Some(InstallState::Downloading)
+            || self.update_install_state == Some(InstallState::Verification)
+        {
+            return;
+        }
+        let Some(update) = self.update_available.clone() else {
+            return;
+        };
+        self.discard_staged_update();
+        match updates::owned_install_path(&updates::current_target()) {
+            Ok(_) => {
+                self.update_progress = (0, None);
+                self.update_cancel = Some(updates::start_install(
+                    update,
+                    updates::current_target(),
+                    install_events.clone(),
+                ));
+            }
+            Err(error) => {
+                self.update_install_state = Some(InstallState::Failed(format!(
+                    "This build cannot update itself: {error:#}"
+                )));
+            }
+        }
+    }
+
+    fn handle_install_event(&mut self, event: InstallEvent) {
+        match event {
+            InstallEvent::State(state) => {
+                if matches!(state, InstallState::Cancelled | InstallState::Failed(_)) {
+                    self.update_cancel = None;
+                }
+                self.update_install_state = Some(state);
+            }
+            InstallEvent::Progress { received, total } => {
+                self.update_progress = (received, total);
+            }
+            InstallEvent::Ready(plan) => {
+                self.update_cancel = None;
+                if self.overlay == Some(Overlay::Updates) {
+                    self.discard_staged_update();
+                    self.update_plan = Some(plan);
+                    if let Some(plan) = &self.update_plan {
+                        self.staged_update_cleanup.track(plan.staged.clone());
+                    }
+                    self.update_install_state = Some(InstallState::RestartRequired);
+                } else {
+                    let _ = std::fs::remove_file(plan.staged);
+                }
+            }
+        }
+    }
+
+    fn discard_staged_update(&mut self) {
+        if let Some(plan) = self.update_plan.take() {
+            let _ = std::fs::remove_file(plan.staged);
+        }
+        self.staged_update_cleanup.cleanup();
+    }
+
+    fn handle_settings_key(
+        &mut self,
+        key: KeyCode,
+        commands: &mpsc::Sender<DataCommand>,
+        preferences: &mpsc::Sender<Preferences>,
+        release_checks: &mpsc::Sender<UpdateCheckResult>,
+    ) {
+        let count = self.settings_matches().len();
+        match key {
+            KeyCode::Esc => self.overlay = None,
+            KeyCode::Up | KeyCode::Char('k') => {
+                self.settings_index = self.settings_index.saturating_sub(1);
+            }
+            KeyCode::Down | KeyCode::Char('j') => {
+                self.settings_index = (self.settings_index + 1).min(count.saturating_sub(1));
+            }
+            KeyCode::Enter => self.activate_setting(commands, preferences, release_checks),
+            KeyCode::Backspace => {
+                self.settings_query.pop();
+                self.settings_index = 0;
+            }
+            KeyCode::Char(character) if !character.is_control() => {
+                self.settings_query.push(character);
+                self.settings_index = 0;
+            }
+            _ => {}
+        }
+    }
+
+    pub fn settings_matches(&self) -> Vec<usize> {
+        const SETTINGS: [&str; 10] = [
+            "Provider setup and status",
+            "Update channel and status",
+            "Default competition",
+            "Default date",
+            "Status filter",
+            "Team filter",
+            "Timezone",
+            "Display density",
+            "Reset filters",
+            "First-run checklist",
+        ];
+        let query = self.settings_query.to_lowercase();
+        SETTINGS
+            .iter()
+            .enumerate()
+            .filter_map(|(index, setting)| setting.to_lowercase().contains(&query).then_some(index))
+            .collect()
+    }
+
+    fn activate_setting(
+        &mut self,
+        commands: &mpsc::Sender<DataCommand>,
+        preferences: &mpsc::Sender<Preferences>,
+        release_checks: &mpsc::Sender<UpdateCheckResult>,
+    ) {
+        let Some(setting) = self.settings_matches().get(self.settings_index).copied() else {
+            return;
+        };
+        match setting {
+            0 => {
+                self.preference_message = Some(
+                    "Provider keys stay in the environment. Use --diagnose only when requested."
+                        .to_owned(),
+                );
+            }
+            1 => {
+                self.overlay = Some(Overlay::Updates);
+                if self.update_available.is_none() && !self.update_check_pending {
+                    self.start_update_check(release_checks);
+                }
+            }
+            2 => self.open_competition_picker(),
+            3 => {
+                let today = today_utc();
+                let offset = today.signed_duration_since(self.current_date).num_days();
+                if offset == 0 {
+                    self.preferences.default_date = Some(today.to_string());
+                    self.save_preferences(preferences);
+                } else {
+                    self.change_date(offset, commands, preferences);
+                }
+            }
+            4 => {
+                self.match_filter = self.match_filter.next();
+                self.preferences.default_status_filter = self.match_filter.key().to_owned();
+                self.selected = 0;
+                self.save_preferences(preferences);
+            }
+            5 => self.cycle_team(preferences),
+            6 => {
+                self.preferences.timezone = match self.preferences.timezone {
+                    DisplayTimezone::Local => DisplayTimezone::Utc,
+                    DisplayTimezone::Utc => DisplayTimezone::Local,
+                };
+                self.save_preferences(preferences);
+            }
+            7 => {
+                self.preferences.compact_display = !self.preferences.compact_display;
+                self.save_preferences(preferences);
+            }
+            8 => self.reset_filters(commands, preferences),
+            9 => {
+                self.preferences.setup_dismissed = true;
+                self.save_preferences(preferences);
+            }
+            _ => {}
+        }
+    }
+
+    fn reset_filters(
+        &mut self,
+        commands: &mpsc::Sender<DataCommand>,
+        preferences: &mpsc::Sender<Preferences>,
+    ) {
+        self.competition_filter = None;
+        self.team_filter = None;
+        self.match_filter = MatchFilter::All;
+        self.preferences.default_competition = None;
+        self.preferences.default_team = None;
+        self.preferences.default_status_filter = "all".to_owned();
+        self.preferences.live_only = false;
+        self.preferences.followed_only = false;
+        self.search_query.clear();
+        self.search_input.clear();
+        self.selected = 0;
+        self.fixtures.clear();
+        self.last_updated = None;
+        self.has_provider_data = false;
+        self.freshness = DataFreshness::Loading;
+        self.provider_message = None;
+        self.stream_message = None;
+        if self.competition_selection_requires_fetch {
+            self.send_command(commands, DataCommand::SelectCompetition(None));
+        }
+        self.send_command(commands, DataCommand::SelectDate(self.current_date));
+        self.save_preferences(preferences);
+    }
+
+    fn start_update_check(&mut self, release_checks: &mpsc::Sender<UpdateCheckResult>) {
+        if self.update_check_pending {
+            return;
+        }
+        self.update_check_generation = self.update_check_generation.wrapping_add(1);
+        self.update_check_pending = true;
+        self.preferences.update_last_error = None;
+        updates::start_check(
+            self.update_check_generation,
+            self.preferences.update_channel,
+            updates::current_version().to_owned(),
+            updates::current_commit().map(str::to_owned),
+            updates::current_build_date().map(str::to_owned),
+            updates::current_target(),
+            release_checks.clone(),
+        );
+    }
+
+    fn handle_release_check(
+        &mut self,
+        result: UpdateCheckResult,
+        preferences: &mpsc::Sender<Preferences>,
+    ) {
+        if result.generation != self.update_check_generation
+            || result.channel != self.preferences.update_channel
+        {
+            return;
+        }
+        self.update_check_pending = false;
+        self.preferences.update_last_checked = Some(result.checked_at.to_rfc3339());
+        match result.result {
+            Ok(available) => {
+                self.preferences.update_last_error = None;
+                self.update_available = available.filter(|available| {
+                    self.preferences.skipped_update_version.as_deref()
+                        != Some(available.version.as_str())
+                        || self.preferences.skipped_update_channel != Some(available.channel)
+                });
+            }
+            Err(message) => {
+                self.preferences.update_last_error = Some(message);
+                self.update_available = None;
+            }
+        }
+        self.save_preferences(preferences);
+    }
+
+    fn handle_update(&mut self, update: DataUpdate, preferences: &mpsc::Sender<Preferences>) {
         match update {
             DataUpdate::LiveSnapshot {
                 fixtures,
@@ -466,13 +964,13 @@ impl App {
                 self.demo_mode = false;
                 self.has_provider_data = true;
                 self.selected = 0;
-                self.retain_valid_filters();
+                self.retain_valid_filters(preferences);
             }
             DataUpdate::Competitions(competitions) => {
                 self.competitions = competitions;
                 self.competition_catalog_loading = false;
                 self.competition_catalog_error = None;
-                self.retain_valid_filters();
+                self.retain_valid_filters(preferences);
             }
             DataUpdate::CompetitionsFailed(message) => {
                 self.competition_catalog_loading = false;
@@ -510,7 +1008,7 @@ impl App {
                 self.demo_mode = true;
                 self.has_provider_data = false;
                 self.selected = 0;
-                self.retain_valid_filters();
+                self.retain_valid_filters(preferences);
             }
             DataUpdate::PreferencesFailed(message) => {
                 self.preference_message = Some(message);
@@ -672,7 +1170,12 @@ impl App {
         self.send_command(commands, DataCommand::Refresh);
     }
 
-    fn change_date(&mut self, days: i64, commands: &mpsc::Sender<DataCommand>) {
+    fn change_date(
+        &mut self,
+        days: i64,
+        commands: &mpsc::Sender<DataCommand>,
+        preferences: &mpsc::Sender<Preferences>,
+    ) {
         let next_date = if days < 0 {
             self.current_date
                 .checked_sub_days(Days::new(days.unsigned_abs()))
@@ -685,15 +1188,18 @@ impl App {
         };
 
         self.current_date = next_date;
+        self.preferences.default_date = Some(next_date.to_string());
         self.selected = 0;
         self.fixtures.clear();
         self.last_updated = None;
         self.has_provider_data = false;
         self.team_filter = None;
+        self.preferences.default_team = None;
         self.freshness = DataFreshness::Loading;
         self.provider_message = None;
         self.stream_message = None;
         self.send_command(commands, DataCommand::SelectDate(next_date));
+        self.save_preferences(preferences);
     }
 
     fn send_command(&mut self, commands: &mpsc::Sender<DataCommand>, command: DataCommand) {
@@ -735,7 +1241,12 @@ impl App {
         self.overlay = Some(Overlay::Competitions);
     }
 
-    fn handle_competition_key(&mut self, key: KeyCode, commands: &mpsc::Sender<DataCommand>) {
+    fn handle_competition_key(
+        &mut self,
+        key: KeyCode,
+        commands: &mpsc::Sender<DataCommand>,
+        preferences: &mpsc::Sender<Preferences>,
+    ) {
         let option_count = self.competitions.len() + 1;
         match key {
             KeyCode::Esc => self.overlay = None,
@@ -753,9 +1264,12 @@ impl App {
                     .and_then(|index| self.competitions.get(index))
                     .map(|competition| competition.id);
                 self.competition_filter = competition_id;
+                self.preferences.default_competition = competition_id;
                 self.team_filter = None;
+                self.preferences.default_team = None;
                 self.selected = 0;
                 self.overlay = None;
+                self.save_preferences(preferences);
                 if self.competition_selection_requires_fetch {
                     self.freshness = DataFreshness::Loading;
                     self.provider_message = None;
@@ -766,7 +1280,7 @@ impl App {
         }
     }
 
-    fn cycle_team(&mut self) {
+    fn cycle_team(&mut self, preferences: &mpsc::Sender<Preferences>) {
         self.stream_message = None;
         let mut teams: Vec<_> = self
             .fixtures
@@ -785,28 +1299,42 @@ impl App {
         teams.sort_by(|left, right| left.1.cmp(&right.1));
         teams.dedup_by_key(|team| team.0);
         self.team_filter = next_filter(teams.iter().map(|(id, _)| *id).collect(), self.team_filter);
+        self.preferences.default_team = self.team_filter;
         self.selected = 0;
+        self.save_preferences(preferences);
     }
 
-    fn retain_valid_filters(&mut self) {
+    fn retain_valid_filters(&mut self, preferences: &mpsc::Sender<Preferences>) {
+        let mut changed = false;
         let competitions: Vec<u32> = self
             .competitions
             .iter()
             .map(|competition| competition.id)
             .collect();
-        if self
-            .competition_filter
-            .is_some_and(|id| !competitions.contains(&id))
+        if !competitions.is_empty()
+            && self
+                .competition_filter
+                .is_some_and(|id| !competitions.contains(&id))
         {
             self.competition_filter = None;
+            self.preferences.default_competition = None;
+            changed = true;
         }
-        let teams: Vec<u32> = self
-            .fixtures
-            .iter()
-            .flat_map(|fixture| [fixture.home.id, fixture.away.id])
-            .collect();
-        if self.team_filter.is_some_and(|id| !teams.contains(&id)) {
-            self.team_filter = None;
+        if self.has_provider_data || self.freshness == DataFreshness::Demo {
+            let teams: Vec<u32> = self
+                .fixtures
+                .iter()
+                .flat_map(|fixture| [fixture.home.id, fixture.away.id])
+                .collect();
+            if self.team_filter.is_some_and(|id| !teams.contains(&id)) {
+                self.team_filter = None;
+                self.preferences.default_team = None;
+                changed = true;
+            }
+        }
+        if changed {
+            self.selected = 0;
+            self.save_preferences(preferences);
         }
     }
 
@@ -1007,27 +1535,37 @@ mod tests {
     use super::*;
     use ratatui::{Terminal, backend::TestBackend};
 
+    fn preference_sender() -> mpsc::Sender<Preferences> {
+        let (sender, _) = mpsc::channel(8);
+        sender
+    }
+
     #[test]
     fn live_feed_success_is_independent_and_stale_results_are_not_live() {
         let mut app = App {
             live_feed_enabled: true,
             ..App::default()
         };
+        let preferences = preference_sender();
         let mut fixture = mock::fixtures()[0].clone();
-        app.handle_update(DataUpdate::LiveSnapshot {
-            fixtures: vec![fixture.clone()],
-            fetched_at: Utc::now(),
-            from_cache: false,
-            warning: None,
-        });
+        app.handle_update(
+            DataUpdate::LiveSnapshot {
+                fixtures: vec![fixture.clone()],
+                fetched_at: Utc::now(),
+                from_cache: false,
+                warning: None,
+            },
+            &preferences,
+        );
         assert_eq!(app.live_fixtures.len(), 1);
         assert!(!app.live_feed_stale);
         assert!(app.live_feed_selected);
         assert!(app.live_fixtures[0].is_live());
 
-        app.handle_update(DataUpdate::LiveFailed(
-            "temporary provider outage".to_owned(),
-        ));
+        app.handle_update(
+            DataUpdate::LiveFailed("temporary provider outage".to_owned()),
+            &preferences,
+        );
         assert!(app.live_feed_stale);
         assert!(!app.live_fixtures[0].is_live());
         assert!(matches!(
@@ -1036,12 +1574,15 @@ mod tests {
         ));
 
         fixture.status = MatchStatus::HalfTime;
-        app.handle_update(DataUpdate::LiveSnapshot {
-            fixtures: vec![fixture],
-            fetched_at: Utc::now(),
-            from_cache: false,
-            warning: None,
-        });
+        app.handle_update(
+            DataUpdate::LiveSnapshot {
+                fixtures: vec![fixture],
+                fetched_at: Utc::now(),
+                from_cache: false,
+                warning: None,
+            },
+            &preferences,
+        );
         assert!(!app.live_feed_stale);
         assert!(app.live_fixtures[0].is_live());
     }
@@ -1124,14 +1665,18 @@ mod tests {
             live_feed_enabled: true,
             ..App::default()
         };
+        let preferences = preference_sender();
         let mut fixture = mock::fixtures()[0].clone();
         fixture.status = MatchStatus::Live { minute: Some(20) };
-        app.handle_update(DataUpdate::LiveSnapshot {
-            fixtures: vec![fixture],
-            fetched_at,
-            from_cache: true,
-            warning: None,
-        });
+        app.handle_update(
+            DataUpdate::LiveSnapshot {
+                fixtures: vec![fixture],
+                fetched_at,
+                from_cache: true,
+                warning: None,
+            },
+            &preferences,
+        );
         assert!(app.live_feed_stale);
         app.expire_stale_live_feed();
         assert!(app.live_fixtures.is_empty());
@@ -1192,7 +1737,15 @@ mod tests {
         app.open_competition_picker();
         app.competition_picker_index = 2;
         let (commands, mut receiver) = mpsc::channel(1);
-        app.handle_competition_key(KeyCode::Enter, &commands);
+        let (preferences, mut saved) = mpsc::channel(1);
+        app.handle_competition_key(KeyCode::Enter, &commands, &preferences);
+        assert_eq!(
+            saved
+                .try_recv()
+                .expect("persist competition default")
+                .default_competition,
+            Some(expected)
+        );
 
         assert_eq!(app.competition_filter, Some(expected));
         assert!(
@@ -1226,7 +1779,8 @@ mod tests {
                 .iter()
                 .all(|fixture| matches!(fixture.status, MatchStatus::FullTime))
         );
-        app.cycle_team();
+        let (preferences, _) = mpsc::channel(1);
+        app.cycle_team(&preferences);
         assert!(app.team_filter.is_some());
         assert!(app.visible_fixtures().iter().all(|fixture| {
             Some(fixture.home.id) == app.team_filter || Some(fixture.away.id) == app.team_filter
@@ -1234,14 +1788,153 @@ mod tests {
     }
 
     #[test]
+    fn selected_date_and_status_filter_are_saved_as_defaults() {
+        let mut app = App::default();
+        let (commands, _) = mpsc::channel(2);
+        let (preferences, mut saved) = mpsc::channel(4);
+        let (release_checks, _) = mpsc::channel(1);
+        let (install_events, _) = mpsc::unbounded_channel();
+
+        app.change_date(1, &commands, &preferences);
+        assert_eq!(
+            app.preferences.default_date.as_deref(),
+            Some(app.current_date.to_string().as_str())
+        );
+        assert_eq!(
+            saved
+                .try_recv()
+                .expect("date preference saved")
+                .default_date,
+            app.preferences.default_date
+        );
+        app.handle_event(
+            Event::Key(crossterm::event::KeyEvent::new(
+                KeyCode::Char('s'),
+                KeyModifiers::NONE,
+            )),
+            &commands,
+            &preferences,
+            &release_checks,
+            &install_events,
+        );
+        assert_eq!(app.preferences.default_status_filter, "live");
+        assert_eq!(
+            saved
+                .try_recv()
+                .expect("status preference saved")
+                .default_status_filter,
+            "live"
+        );
+    }
+
+    #[test]
+    fn reset_filters_clears_only_browsing_defaults() {
+        let mut app = App {
+            competition_filter: Some(2021),
+            team_filter: Some(64),
+            match_filter: MatchFilter::Finished,
+            current_date: NaiveDate::from_ymd_opt(2026, 12, 12).expect("date"),
+            search_query: "Liverpool".to_owned(),
+            preferences: Preferences {
+                followed_teams: vec![64],
+                reminders: vec![42],
+                followed_only: true,
+                live_only: true,
+                default_date: Some("2026-12-12".to_owned()),
+                ..Preferences::default()
+            },
+            ..App::default()
+        };
+        let (commands, mut command_receiver) = mpsc::channel(2);
+        let (preferences, mut saved) = mpsc::channel(2);
+        app.reset_filters(&commands, &preferences);
+
+        assert_eq!(app.competition_filter, None);
+        assert_eq!(app.team_filter, None);
+        assert_eq!(app.match_filter, MatchFilter::All);
+        assert_eq!(
+            app.current_date,
+            NaiveDate::from_ymd_opt(2026, 12, 12).expect("date")
+        );
+        assert_eq!(app.preferences.default_date.as_deref(), Some("2026-12-12"));
+        assert!(matches!(
+            command_receiver.try_recv().expect("refresh preserved date"),
+            DataCommand::SelectDate(date) if date == app.current_date
+        ));
+        assert!(app.search_query.is_empty());
+        assert!(app.preferences.followed_teams.contains(&64));
+        assert!(app.preferences.reminders.contains(&42));
+        let persisted = saved.try_recv().expect("reset preferences saved");
+        assert_eq!(persisted.default_status_filter, "all");
+        assert!(persisted.default_competition.is_none());
+        assert_eq!(persisted.default_date.as_deref(), Some("2026-12-12"));
+        assert!(!persisted.live_only && !persisted.followed_only);
+    }
+
+    #[test]
+    fn restored_filters_wait_for_data_then_persist_invalid_filter_cleanup() {
+        let mut app = App {
+            competition_filter: Some(9999),
+            team_filter: Some(64),
+            competitions: Vec::new(),
+            fixtures: Vec::new(),
+            has_provider_data: false,
+            freshness: DataFreshness::Loading,
+            preferences: Preferences {
+                default_competition: Some(9999),
+                default_team: Some(64),
+                ..Preferences::default()
+            },
+            ..App::default()
+        };
+        let (preferences, mut saved) = mpsc::channel(4);
+        app.retain_valid_filters(&preferences);
+        assert_eq!(app.competition_filter, Some(9999));
+        assert_eq!(app.team_filter, Some(64));
+        assert!(saved.try_recv().is_err());
+
+        app.competitions = vec![mock::fixtures()[0].competition.clone()];
+        app.retain_valid_filters(&preferences);
+        assert_eq!(app.competition_filter, None);
+        assert_eq!(app.team_filter, Some(64));
+        let saved_preferences = saved.try_recv().expect("invalid competition persisted");
+        assert!(saved_preferences.default_competition.is_none());
+        assert_eq!(saved_preferences.default_team, Some(64));
+
+        app.fixtures = vec![mock::fixtures()[0].clone()];
+        app.has_provider_data = true;
+        app.retain_valid_filters(&preferences);
+        assert_eq!(app.team_filter, Some(64));
+        assert_eq!(app.preferences.default_team, Some(64));
+        assert!(saved.try_recv().is_err());
+
+        app.team_filter = Some(9998);
+        app.preferences.default_team = Some(9998);
+        app.retain_valid_filters(&preferences);
+        assert_eq!(app.team_filter, None);
+        assert_eq!(app.preferences.default_team, None);
+        assert!(
+            saved
+                .try_recv()
+                .expect("invalid team cleanup persisted")
+                .default_team
+                .is_none()
+        );
+    }
+
+    #[test]
     fn update_for_another_date_does_not_replace_current_matches() {
         let mut app = App::default();
         let fixture_count = app.fixtures.len();
         let other_date = app.current_date.succ_opt().expect("next date");
-        app.handle_update(DataUpdate::Failed {
-            date: other_date,
-            message: "not current".to_owned(),
-        });
+        let preferences = preference_sender();
+        app.handle_update(
+            DataUpdate::Failed {
+                date: other_date,
+                message: "not current".to_owned(),
+            },
+            &preferences,
+        );
         assert_eq!(app.fixtures.len(), fixture_count);
         assert_eq!(app.freshness, DataFreshness::Demo);
     }
@@ -1250,21 +1943,28 @@ mod tests {
     fn failed_refresh_keeps_provider_snapshot_marked_as_cached() {
         let mut app = App::default();
         let date = app.current_date;
-        app.handle_update(DataUpdate::Snapshot {
-            date,
-            snapshot: crate::storage::CachedSnapshot {
-                fetched_at: chrono::Utc::now(),
-                fixtures: mock::fixtures_on(date),
+        let preferences = preference_sender();
+        app.handle_update(
+            DataUpdate::Snapshot {
+                date,
+                snapshot: crate::storage::CachedSnapshot {
+                    fetched_at: chrono::Utc::now(),
+                    fixtures: mock::fixtures_on(date),
+                },
+                from_cache: true,
+                warning: None,
             },
-            from_cache: true,
-            warning: None,
-        });
+            &preferences,
+        );
         let fixture_count = app.fixtures.len();
 
-        app.handle_update(DataUpdate::Failed {
-            date,
-            message: "provider unavailable".to_owned(),
-        });
+        app.handle_update(
+            DataUpdate::Failed {
+                date,
+                message: "provider unavailable".to_owned(),
+            },
+            &preferences,
+        );
 
         assert_eq!(app.freshness, DataFreshness::Cached);
         assert_eq!(app.fixtures.len(), fixture_count);
@@ -1279,6 +1979,8 @@ mod tests {
         };
         let (commands, _) = mpsc::channel(1);
         let (preferences, _) = mpsc::channel(1);
+        let (release_checks, _) = mpsc::channel(1);
+        let (install_events, _) = mpsc::unbounded_channel();
 
         app.handle_event(
             Event::Key(crossterm::event::KeyEvent::new(
@@ -1287,6 +1989,8 @@ mod tests {
             )),
             &commands,
             &preferences,
+            &release_checks,
+            &install_events,
         );
 
         assert!(
@@ -1304,6 +2008,8 @@ mod tests {
         };
         let (commands, _) = mpsc::channel(1);
         let (preferences, mut saved_preferences) = mpsc::channel(1);
+        let (release_checks, _) = mpsc::channel(1);
+        let (install_events, _) = mpsc::unbounded_channel();
 
         for expected in [
             Some(CommentaryLanguage::Arabic),
@@ -1318,6 +2024,8 @@ mod tests {
                 )),
                 &commands,
                 &preferences,
+                &release_checks,
+                &install_events,
             );
             assert_eq!(app.preferences.commentary_language, expected);
             assert!(
@@ -1340,6 +2048,8 @@ mod tests {
         let mut app = App::default();
         let (commands, _) = mpsc::channel(1);
         let (preferences, _) = mpsc::channel(1);
+        let (release_checks, _) = mpsc::channel(1);
+        let (install_events, _) = mpsc::unbounded_channel();
 
         app.handle_event(
             Event::Key(crossterm::event::KeyEvent::new(
@@ -1348,6 +2058,8 @@ mod tests {
             )),
             &commands,
             &preferences,
+            &release_checks,
+            &install_events,
         );
 
         assert!(app.stream_message.is_none());
@@ -1394,6 +2106,391 @@ mod tests {
 
         fixture.utc_date = (Utc::now() - chrono::Duration::minutes(1)).to_rfc3339();
         assert!(app.kickoff_countdown(&fixture).is_none());
+    }
+
+    #[test]
+    fn update_discovery_results_refresh_and_persist_status() {
+        let mut app = App::default();
+        let (preferences, mut saved_preferences) = mpsc::channel(1);
+        let checked_at = Utc::now();
+        app.update_check_pending = true;
+        app.handle_release_check(
+            UpdateCheckResult {
+                generation: 0,
+                channel: crate::storage::UpdateChannel::Stable,
+                checked_at,
+                result: Ok(Some(AvailableUpdate {
+                    version: "0.2.0".to_owned(),
+                    channel: crate::storage::UpdateChannel::Stable,
+                    commit: None,
+                    notes: Some("Short change note".to_owned()),
+                })),
+            },
+            &preferences,
+        );
+
+        assert!(!app.update_check_pending);
+        assert_eq!(
+            app.update_available
+                .as_ref()
+                .map(|available| available.version.as_str()),
+            Some("0.2.0")
+        );
+        assert!(app.update_install_state.is_none());
+        assert_eq!(
+            app.preferences.update_last_checked.as_deref(),
+            Some(checked_at.to_rfc3339().as_str())
+        );
+        assert!(
+            saved_preferences
+                .try_recv()
+                .expect("update status is persisted")
+                .update_last_checked
+                .is_some()
+        );
+    }
+
+    #[test]
+    fn skipping_an_offered_version_persists_without_disabling_checks() {
+        let mut app = App {
+            overlay: Some(Overlay::Updates),
+            update_available: Some(AvailableUpdate {
+                version: "0.2.0".to_owned(),
+                channel: crate::storage::UpdateChannel::Stable,
+                commit: None,
+                notes: None,
+            }),
+            ..App::default()
+        };
+        let (preferences, mut saved_preferences) = mpsc::channel(4);
+        let (release_checks, _) = mpsc::channel(1);
+        let (install_events, _) = mpsc::unbounded_channel();
+
+        app.handle_update_settings_key(
+            KeyCode::Char('x'),
+            &preferences,
+            &release_checks,
+            &install_events,
+        );
+
+        assert!(app.update_available.is_none());
+        assert_eq!(
+            app.preferences.skipped_update_version.as_deref(),
+            Some("0.2.0")
+        );
+        assert_eq!(
+            app.preferences.skipped_update_channel,
+            Some(crate::storage::UpdateChannel::Stable)
+        );
+        assert_eq!(app.preferences.update_mode, UpdateMode::Notify);
+        assert!(app.preferences.update_check_on_startup);
+        let saved = saved_preferences
+            .try_recv()
+            .expect("skip choice is persisted");
+        assert_eq!(saved.skipped_update_version.as_deref(), Some("0.2.0"));
+
+        app.update_check_pending = true;
+        app.handle_release_check(
+            UpdateCheckResult {
+                generation: 0,
+                channel: crate::storage::UpdateChannel::Stable,
+                checked_at: Utc::now(),
+                result: Ok(Some(AvailableUpdate {
+                    version: "0.2.0".to_owned(),
+                    channel: crate::storage::UpdateChannel::Stable,
+                    commit: None,
+                    notes: None,
+                })),
+            },
+            &preferences,
+        );
+        assert!(app.update_available.is_none());
+
+        app.update_check_pending = true;
+        app.handle_release_check(
+            UpdateCheckResult {
+                generation: 0,
+                channel: crate::storage::UpdateChannel::Stable,
+                checked_at: Utc::now(),
+                result: Ok(Some(AvailableUpdate {
+                    version: "0.2.1".to_owned(),
+                    channel: crate::storage::UpdateChannel::Stable,
+                    commit: None,
+                    notes: None,
+                })),
+            },
+            &preferences,
+        );
+        assert_eq!(
+            app.update_available
+                .as_ref()
+                .map(|available| available.version.as_str()),
+            Some("0.2.1")
+        );
+    }
+
+    #[test]
+    fn release_check_for_previous_channel_cannot_replace_current_status() {
+        let mut app = App::default();
+        app.preferences.update_mode = UpdateMode::Off;
+        app.update_check_pending = true;
+        let (preferences, _) = mpsc::channel(2);
+        let (release_checks, _) = mpsc::channel(1);
+        let (install_events, _) = mpsc::unbounded_channel();
+        app.handle_update_settings_key(
+            KeyCode::Char('c'),
+            &preferences,
+            &release_checks,
+            &install_events,
+        );
+        assert_eq!(
+            app.preferences.update_channel,
+            crate::storage::UpdateChannel::Rolling
+        );
+        app.update_check_pending = true;
+
+        app.handle_release_check(
+            UpdateCheckResult {
+                generation: 0,
+                channel: crate::storage::UpdateChannel::Stable,
+                checked_at: Utc::now(),
+                result: Ok(Some(AvailableUpdate {
+                    version: "9.9.9".to_owned(),
+                    channel: crate::storage::UpdateChannel::Stable,
+                    commit: None,
+                    notes: None,
+                })),
+            },
+            &preferences,
+        );
+
+        assert!(app.update_available.is_none());
+        assert!(app.preferences.update_last_checked.is_none());
+        assert!(app.update_check_pending);
+    }
+
+    #[test]
+    fn update_settings_can_turn_off_startup_checks_and_select_rolling() {
+        let mut app = App::default();
+        assert_eq!(
+            app.preferences.update_channel,
+            crate::storage::UpdateChannel::Stable
+        );
+        let (preferences, mut saved_preferences) = mpsc::channel(2);
+        let (release_checks, _) = mpsc::channel(1);
+        let (install_events, _) = mpsc::unbounded_channel();
+        app.preferences.update_mode = UpdateMode::Off;
+
+        app.handle_update_settings_key(
+            KeyCode::Char('c'),
+            &preferences,
+            &release_checks,
+            &install_events,
+        );
+        app.handle_update_settings_key(
+            KeyCode::Char('s'),
+            &preferences,
+            &release_checks,
+            &install_events,
+        );
+
+        assert_eq!(
+            app.preferences.update_channel,
+            crate::storage::UpdateChannel::Rolling
+        );
+        assert!(!app.preferences.update_check_on_startup);
+        assert_eq!(
+            saved_preferences
+                .try_recv()
+                .expect("channel preference saved")
+                .update_channel,
+            crate::storage::UpdateChannel::Rolling
+        );
+        assert!(
+            !saved_preferences
+                .try_recv()
+                .expect("startup preference saved")
+                .update_check_on_startup
+        );
+    }
+
+    #[test]
+    fn source_build_cannot_self_install_discovered_release() {
+        let mut app = App {
+            update_available: Some(AvailableUpdate {
+                version: "0.2.0".to_owned(),
+                channel: crate::storage::UpdateChannel::Stable,
+                commit: None,
+                notes: None,
+            }),
+            ..App::default()
+        };
+        let (events, _) = mpsc::unbounded_channel();
+        app.begin_install(&events);
+        assert!(matches!(
+            app.update_install_state,
+            Some(InstallState::Failed(ref message)) if message.contains("cannot update itself")
+        ));
+        assert!(app.update_cancel.is_none());
+    }
+
+    fn staged_update_plan(path: std::path::PathBuf) -> updates::InstallPlan {
+        updates::InstallPlan {
+            executable: path.with_file_name("sportui"),
+            staged: path,
+            version: "0.2.0".to_owned(),
+            commit: None,
+            notes: None,
+        }
+    }
+
+    fn local_stage_directory() -> tempfile::TempDir {
+        tempfile::Builder::new()
+            .prefix(".sportui-stage-test-")
+            .tempdir_in(".")
+            .expect("create project-local test stage directory")
+    }
+
+    #[test]
+    fn staged_updates_are_removed_when_deferred_retried_or_replaced() {
+        let directory = local_stage_directory();
+        let deferred_path = directory.path().join("deferred-stage");
+        std::fs::write(&deferred_path, b"staged").expect("write deferred stage");
+        let mut deferred = App {
+            overlay: Some(Overlay::Updates),
+            update_install_state: Some(InstallState::RestartRequired),
+            update_plan: Some(staged_update_plan(deferred_path.clone())),
+            ..App::default()
+        };
+        let (preferences, _) = mpsc::channel(1);
+        let (release_checks, _) = mpsc::channel(1);
+        let (install_events, _) = mpsc::unbounded_channel();
+        deferred.handle_update_settings_key(
+            KeyCode::Esc,
+            &preferences,
+            &release_checks,
+            &install_events,
+        );
+        assert!(!deferred_path.exists());
+        assert!(deferred.update_plan.is_none());
+
+        let retry_path = directory.path().join("retry-stage");
+        std::fs::write(&retry_path, b"staged").expect("write retry stage");
+        let mut retry = App {
+            update_available: Some(AvailableUpdate {
+                version: "0.2.1".to_owned(),
+                channel: crate::storage::UpdateChannel::Stable,
+                commit: None,
+                notes: None,
+            }),
+            update_plan: Some(staged_update_plan(retry_path.clone())),
+            ..App::default()
+        };
+        retry.begin_install(&install_events);
+        assert!(!retry_path.exists());
+
+        let old_path = directory.path().join("old-stage");
+        let new_path = directory.path().join("new-stage");
+        std::fs::write(&old_path, b"old").expect("write old stage");
+        std::fs::write(&new_path, b"new").expect("write replacement stage");
+        let mut replacement = App {
+            overlay: Some(Overlay::Updates),
+            update_plan: Some(staged_update_plan(old_path.clone())),
+            ..App::default()
+        };
+        replacement.handle_install_event(InstallEvent::Ready(staged_update_plan(new_path.clone())));
+        assert!(!old_path.exists());
+        assert!(new_path.exists());
+        drop(replacement);
+        assert!(!new_path.exists());
+    }
+
+    #[test]
+    fn staged_update_is_kept_only_when_restart_ownership_is_transferred() {
+        let directory = local_stage_directory();
+        let staged = directory.path().join("restart-stage");
+        std::fs::write(&staged, b"staged").expect("write restart stage");
+        let cleanup = StagedUpdateCleanup {
+            staged: Some(staged.clone()),
+            preserve: true,
+        };
+
+        drop(cleanup);
+        assert!(staged.exists());
+        std::fs::remove_file(staged).expect("remove preserved test stage");
+    }
+
+    #[test]
+    fn first_run_setup_exposes_settings_and_persists_dismissal() {
+        let mut app = App {
+            overlay: Some(Overlay::FirstRun),
+            ..App::default()
+        };
+        let (commands, _) = mpsc::channel(1);
+        let (preferences, mut saved) = mpsc::channel(2);
+        let (release_checks, _) = mpsc::channel(1);
+        let (install_events, _) = mpsc::unbounded_channel();
+
+        app.handle_event(
+            Event::Key(crossterm::event::KeyEvent::new(
+                KeyCode::Char('S'),
+                KeyModifiers::NONE,
+            )),
+            &commands,
+            &preferences,
+            &release_checks,
+            &install_events,
+        );
+        assert_eq!(app.overlay, Some(Overlay::Settings));
+        assert!(app.preferences.setup_dismissed);
+        assert!(
+            saved
+                .try_recv()
+                .expect("first-run dismissal saved")
+                .setup_dismissed
+        );
+    }
+
+    #[test]
+    fn post_update_welcome_is_dismissed_once_and_retains_notes() {
+        let mut app = App {
+            overlay: Some(Overlay::Welcome),
+            preferences: Preferences {
+                pending_welcome: true,
+                latest_release_notes: Some("Short release notes".to_owned()),
+                setup_dismissed: true,
+                ..Preferences::default()
+            },
+            ..App::default()
+        };
+        let (commands, _) = mpsc::channel(1);
+        let (preferences, mut saved) = mpsc::channel(1);
+        let (release_checks, _) = mpsc::channel(1);
+        let (install_events, _) = mpsc::unbounded_channel();
+
+        app.handle_event(
+            Event::Key(crossterm::event::KeyEvent::new(
+                KeyCode::Enter,
+                KeyModifiers::NONE,
+            )),
+            &commands,
+            &preferences,
+            &release_checks,
+            &install_events,
+        );
+
+        assert_eq!(app.overlay, None);
+        assert!(!app.preferences.pending_welcome);
+        assert_eq!(
+            app.preferences.latest_release_notes.as_deref(),
+            Some("Short release notes")
+        );
+        assert!(
+            !saved
+                .try_recv()
+                .expect("welcome dismissal persisted")
+                .pending_welcome
+        );
     }
 
     #[test]

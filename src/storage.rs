@@ -22,6 +22,55 @@ pub enum CommentaryLanguage {
     Spanish,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum UpdateChannel {
+    #[default]
+    Stable,
+    Rolling,
+}
+
+impl UpdateChannel {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Stable => "Stable",
+            Self::Rolling => "Rolling",
+        }
+    }
+
+    pub fn next(self) -> Self {
+        match self {
+            Self::Stable => Self::Rolling,
+            Self::Rolling => Self::Stable,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum UpdateMode {
+    Off,
+    #[default]
+    Notify,
+    AskBeforeInstall,
+}
+
+impl UpdateMode {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Off => "Off",
+            Self::Notify => "Notify",
+            Self::AskBeforeInstall => "Ask before install",
+        }
+    }
+
+    pub fn next(self) -> Self {
+        match self {
+            Self::Off => Self::Notify,
+            Self::Notify => Self::AskBeforeInstall,
+            Self::AskBeforeInstall => Self::Off,
+        }
+    }
+}
+
 impl CommentaryLanguage {
     pub fn label(self) -> &'static str {
         match self {
@@ -40,7 +89,7 @@ impl CommentaryLanguage {
     }
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Preferences {
     pub followed_teams: Vec<u32>,
@@ -50,6 +99,102 @@ pub struct Preferences {
     pub commentary_language: Option<CommentaryLanguage>,
     pub live_only: bool,
     pub followed_only: bool,
+    pub default_competition: Option<u32>,
+    pub default_team: Option<u32>,
+    pub default_date: Option<String>,
+    pub default_status_filter: String,
+    pub compact_display: bool,
+    pub setup_dismissed: bool,
+    #[serde(skip_serializing)]
+    pub pending_welcome: bool,
+    #[serde(skip_serializing)]
+    pub latest_release_notes: Option<String>,
+    #[serde(skip_serializing)]
+    pub skipped_update_version: Option<String>,
+    #[serde(skip_serializing)]
+    pub skipped_update_channel: Option<UpdateChannel>,
+    pub update_channel: UpdateChannel,
+    pub update_mode: UpdateMode,
+    pub update_check_on_startup: bool,
+    pub update_last_checked: Option<String>,
+    pub update_last_error: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+struct GlobalUpdatePreferences {
+    update_channel: UpdateChannel,
+    update_mode: UpdateMode,
+    update_check_on_startup: bool,
+    update_last_checked: Option<String>,
+    update_last_error: Option<String>,
+    app_state_version: u8,
+    pending_welcome: bool,
+    latest_release_notes: Option<String>,
+    skipped_update_version: Option<String>,
+    skipped_update_channel: Option<UpdateChannel>,
+}
+
+impl From<&Preferences> for GlobalUpdatePreferences {
+    fn from(preferences: &Preferences) -> Self {
+        Self {
+            update_channel: preferences.update_channel,
+            update_mode: preferences.update_mode,
+            update_check_on_startup: preferences.update_check_on_startup,
+            update_last_checked: preferences.update_last_checked.clone(),
+            update_last_error: preferences.update_last_error.clone(),
+            app_state_version: 1,
+            pending_welcome: preferences.pending_welcome,
+            latest_release_notes: preferences.latest_release_notes.clone(),
+            skipped_update_version: preferences.skipped_update_version.clone(),
+            skipped_update_channel: preferences.skipped_update_channel,
+        }
+    }
+}
+
+impl GlobalUpdatePreferences {
+    fn apply(self, preferences: &mut Preferences) {
+        preferences.update_channel = self.update_channel;
+        preferences.update_mode = self.update_mode;
+        preferences.update_check_on_startup = self.update_check_on_startup;
+        preferences.update_last_checked = self.update_last_checked;
+        preferences.update_last_error = self.update_last_error;
+        if self.app_state_version >= 1 {
+            preferences.pending_welcome = self.pending_welcome;
+            preferences.latest_release_notes = self.latest_release_notes;
+            preferences.skipped_update_version = self.skipped_update_version;
+            preferences.skipped_update_channel = self.skipped_update_channel;
+        }
+    }
+}
+
+impl Default for Preferences {
+    fn default() -> Self {
+        Self {
+            followed_teams: Vec::new(),
+            followed_competitions: Vec::new(),
+            reminders: Vec::new(),
+            timezone: DisplayTimezone::default(),
+            commentary_language: None,
+            live_only: false,
+            followed_only: false,
+            default_competition: None,
+            default_team: None,
+            default_date: None,
+            default_status_filter: "all".to_owned(),
+            compact_display: false,
+            setup_dismissed: false,
+            pending_welcome: false,
+            latest_release_notes: None,
+            skipped_update_version: None,
+            skipped_update_channel: None,
+            update_channel: UpdateChannel::default(),
+            update_mode: UpdateMode::default(),
+            update_check_on_startup: true,
+            update_last_checked: None,
+            update_last_error: None,
+        }
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -157,6 +302,10 @@ fn open_database(path: &Path) -> Result<Connection> {
             CREATE TABLE IF NOT EXISTS user_preferences_by_source (
                source_id TEXT PRIMARY KEY NOT NULL,
                payload TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS global_update_preferences (
+               id INTEGER PRIMARY KEY CHECK (id = 1),
+               payload TEXT NOT NULL
             );",
         )
         .context("initializing SQLite fixture cache")?;
@@ -180,16 +329,32 @@ fn load_preferences(path: &Path, source_id: &str) -> Result<Preferences> {
         )
         .optional()
         .context("reading user preferences from SQLite")?;
-    payload
+    let mut preferences = payload
         .map(|payload| serde_json::from_str(&payload).context("decoding user preferences"))
         .transpose()
-        .map(|preferences| preferences.unwrap_or_default())
+        .map(|preferences| preferences.unwrap_or_default())?;
+    let updates: Option<String> = connection
+        .query_row(
+            "SELECT payload FROM global_update_preferences WHERE id = 1",
+            [],
+            |row| row.get(0),
+        )
+        .optional()
+        .context("reading global update preferences")?;
+    if let Some(updates) = updates {
+        let updates: GlobalUpdatePreferences =
+            serde_json::from_str(&updates).context("decoding global update preferences")?;
+        updates.apply(&mut preferences);
+    }
+    Ok(preferences)
 }
 
 fn save_preferences(path: &Path, source_id: &str, preferences: Preferences) -> Result<()> {
     let connection = open_database(path)?;
     let payload =
         serde_json::to_string(&preferences).context("encoding user preferences for SQLite")?;
+    let update_preferences = serde_json::to_string(&GlobalUpdatePreferences::from(&preferences))
+        .context("encoding global update preferences for SQLite")?;
     connection
         .execute(
             "INSERT INTO user_preferences_by_source (source_id, payload) VALUES (?1, ?2)
@@ -197,6 +362,13 @@ fn save_preferences(path: &Path, source_id: &str, preferences: Preferences) -> R
             params![source_id, payload],
         )
         .context("saving user preferences to SQLite")?;
+    connection
+        .execute(
+            "INSERT INTO global_update_preferences (id, payload) VALUES (1, ?1)
+             ON CONFLICT(id) DO UPDATE SET payload = excluded.payload",
+            [update_preferences],
+        )
+        .context("saving global update preferences to SQLite")?;
     Ok(())
 }
 
@@ -393,6 +565,13 @@ mod tests {
             commentary_language: Some(CommentaryLanguage::Arabic),
             live_only: true,
             followed_only: false,
+            default_competition: Some(2021),
+            default_team: Some(64),
+            default_date: Some("2026-12-13".to_owned()),
+            default_status_filter: "live".to_owned(),
+            compact_display: true,
+            setup_dismissed: true,
+            ..Preferences::default()
         };
         store
             .save(preferences.clone())
@@ -446,6 +625,95 @@ mod tests {
         assert_eq!(
             primary.load().await.expect("primary preferences"),
             primary_preferences
+        );
+    }
+
+    #[tokio::test]
+    async fn update_settings_are_shared_between_data_providers() {
+        let directory = tempfile::tempdir().expect("temporary preferences directory");
+        let path = directory.path().join("sportui.sqlite3");
+        let primary = PreferencesStore {
+            path: path.clone(),
+            source_id: "football-data.org".to_owned(),
+        };
+        let community = PreferencesStore {
+            path,
+            source_id: "openligadb:bl1:2026".to_owned(),
+        };
+        primary
+            .save(Preferences {
+                update_channel: UpdateChannel::Rolling,
+                update_mode: UpdateMode::AskBeforeInstall,
+                ..Preferences::default()
+            })
+            .await
+            .expect("save global update settings");
+
+        let community_preferences = community.load().await.expect("load community settings");
+        assert_eq!(community_preferences.update_channel, UpdateChannel::Rolling);
+        assert_eq!(
+            community_preferences.update_mode,
+            UpdateMode::AskBeforeInstall
+        );
+        assert!(community_preferences.followed_teams.is_empty());
+    }
+
+    #[tokio::test]
+    async fn welcome_and_skipped_version_are_global_not_provider_scoped() {
+        let directory = tempfile::tempdir().expect("temporary preferences directory");
+        let path = directory.path().join("sportui.sqlite3");
+        let primary = PreferencesStore {
+            path: path.clone(),
+            source_id: "football-data.org".to_owned(),
+        };
+        let community = PreferencesStore {
+            path: path.clone(),
+            source_id: "openligadb:bl1:2026".to_owned(),
+        };
+        primary
+            .save(Preferences {
+                pending_welcome: true,
+                latest_release_notes: Some("Release notes".to_owned()),
+                skipped_update_version: Some("1.2.3".to_owned()),
+                skipped_update_channel: Some(UpdateChannel::Stable),
+                ..Preferences::default()
+            })
+            .await
+            .expect("save global application state");
+
+        let provider_payload: String = Connection::open(&path)
+            .expect("open preferences database")
+            .query_row(
+                "SELECT payload FROM user_preferences_by_source WHERE source_id = ?1",
+                ["football-data.org"],
+                |row| row.get(0),
+            )
+            .expect("read provider preferences");
+        assert!(!provider_payload.contains("pending_welcome"));
+        assert!(!provider_payload.contains("latest_release_notes"));
+        assert!(!provider_payload.contains("skipped_update_version"));
+
+        let restored = community.load().await.expect("load from another provider");
+        assert!(restored.pending_welcome);
+        assert_eq!(
+            restored.latest_release_notes.as_deref(),
+            Some("Release notes")
+        );
+        assert_eq!(restored.skipped_update_version.as_deref(), Some("1.2.3"));
+        assert_eq!(restored.skipped_update_channel, Some(UpdateChannel::Stable));
+        community
+            .save(Preferences {
+                followed_teams: vec![12],
+                ..restored
+            })
+            .await
+            .expect("save provider settings without losing global state");
+        assert!(
+            primary
+                .load()
+                .await
+                .expect("reload global state")
+                .pending_welcome
         );
     }
 }

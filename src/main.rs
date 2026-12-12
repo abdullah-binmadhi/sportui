@@ -7,6 +7,7 @@ mod providers;
 mod service;
 mod storage;
 mod ui;
+mod updates;
 
 use std::{
     io::{self, Stdout},
@@ -73,10 +74,23 @@ impl Drop for TerminalGuard {
 
 #[tokio::main]
 async fn main() -> Result<()> {
-    if std::env::args()
-        .skip(1)
-        .any(|argument| argument == "--diagnose")
-    {
+    let arguments = std::env::args().skip(1).collect::<Vec<_>>();
+    if arguments.iter().any(|argument| argument == "--version") {
+        let target = option_env!("SPORTUI_TARGET")
+            .map(str::to_owned)
+            .unwrap_or_else(|| format!("{}-{}", std::env::consts::OS, std::env::consts::ARCH));
+        println!(
+            "sportui {} ({}; {}; {}; {})",
+            env!("CARGO_PKG_VERSION"),
+            option_env!("SPORTUI_BUILD_CHANNEL").unwrap_or("source"),
+            option_env!("SPORTUI_COMMIT_SHA").unwrap_or("unknown commit"),
+            option_env!("SPORTUI_BUILD_DATE").unwrap_or("unknown build date"),
+            target
+        );
+        return Ok(());
+    }
+
+    if arguments.iter().any(|argument| argument == "--diagnose") {
         return diagnostics::run().await;
     }
 

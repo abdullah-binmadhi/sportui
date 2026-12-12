@@ -1,0 +1,248 @@
+name: Build and publish releases
+
+on:
+  push:
+    branches:
+      - main
+    tags:
+      - "v*"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: Build ${{ matrix.label }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - label: Linux x86_64
+            runner: ubuntu-22.04
+            target: x86_64-unknown-linux-gnu
+            binary: sportui-linux-x86_64
+            source_binary: target/x86_64-unknown-linux-gnu/release/sportui
+          - label: macOS Apple Silicon
+            runner: macos-15
+            target: aarch64-apple-darwin
+            binary: sportui-macos-aarch64
+            source_binary: target/aarch64-apple-darwin/release/sportui
+          - label: Windows x86_64
+            runner: windows-2022
+            target: x86_64-pc-windows-msvc
+            binary: sportui-windows-x86_64.exe
+            source_binary: target/x86_64-pc-windows-msvc/release/sportui.exe
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - name: Check out source
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: 0
+
+      - name: Install stable Rust
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          toolchain: stable
+
+      - name: Cache Rust build
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          key: ${{ matrix.target }}
+
+      - name: Test release build
+        shell: bash
+        run: cargo test --locked
+
+      - name: Set build metadata
+        shell: bash
+        run: echo "SPORTUI_BUILD_DATE=$(date -u +%Y-%m-%dT%H:%M:%SZ)" >> "$GITHUB_ENV"
+
+      - name: Build release binary
+        shell: bash
+        env:
+          SPORTUI_BUILD_CHANNEL: ${{ startsWith(github.ref, 'refs/tags/v') && 'stable' || 'rolling' }}
+          SPORTUI_COMMIT_SHA: ${{ github.sha }}
+          SPORTUI_TARGET: ${{ matrix.target }}
+        run: cargo build --locked --release --target "${SPORTUI_TARGET}"
+
+      - name: Smoke-test native release binary
+        shell: bash
+        env:
+          SPORTUI_BUILD_CHANNEL: ${{ startsWith(github.ref, 'refs/tags/v') && 'stable' || 'rolling' }}
+          SPORTUI_COMMIT_SHA: ${{ github.sha }}
+          SPORTUI_TARGET: ${{ matrix.target }}
+          SPORTUI_SOURCE_BINARY: ${{ matrix.source_binary }}
+        run: |
+          set -euo pipefail
+          version_output="$("${SPORTUI_SOURCE_BINARY}" --version)"
+          printf '%s\n' "$version_output"
+          for expected in \
+            "$SPORTUI_BUILD_CHANNEL" \
+            "$SPORTUI_COMMIT_SHA" \
+            "$SPORTUI_BUILD_DATE" \
+            "$SPORTUI_TARGET"; do
+            if [[ "$version_output" != *"$expected"* ]]; then
+              echo "Release binary metadata is missing: $expected" >&2
+              exit 1
+            fi
+          done
+
+      - name: Stage binary and build metadata
+        shell: bash
+        env:
+          SPORTUI_TARGET: ${{ matrix.target }}
+          SPORTUI_BINARY_NAME: ${{ matrix.binary }}
+          SPORTUI_SOURCE_BINARY: ${{ matrix.source_binary }}
+          SPORTUI_BUILD_CHANNEL: ${{ startsWith(github.ref, 'refs/tags/v') && 'stable' || 'rolling' }}
+        run: |
+          set -euo pipefail
+          mkdir -p release-out
+          cp "${SPORTUI_SOURCE_BINARY}" "release-out/${SPORTUI_BINARY_NAME}"
+          version="$(sed -n 's/^version = "\([^"]*\)"/\1/p' Cargo.toml | head -n 1)"
+          metadata_name="${SPORTUI_BINARY_NAME}.metadata.json"
+          printf '{\n  "version": "%s",\n  "channel": "%s",\n  "target": "%s",\n  "commit": "%s",\n  "build_date": "%s"\n}\n' \
+            "$version" "$SPORTUI_BUILD_CHANNEL" "$SPORTUI_TARGET" "$GITHUB_SHA" "$SPORTUI_BUILD_DATE" \
+            > "release-out/${metadata_name}"
+
+      - name: Upload target artifacts
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: sportui-release-${{ matrix.target }}
+          path: release-out/*
+          if-no-files-found: error
+          retention-days: 7
+
+  publish:
+    name: Publish release
+    needs: build
+    runs-on: ubuntu-22.04
+    permissions:
+      contents: write
+    steps:
+      - name: Check out source
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: 0
+
+      - name: Download target artifacts
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          pattern: sportui-release-*
+          path: release
+          merge-multiple: true
+
+      - name: Verify release inputs and prepare notes
+        id: release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          version="$(sed -n 's/^version = "\([^"]*\)"/\1/p' Cargo.toml | head -n 1)"
+          tag_commit="$(git rev-parse "${GITHUB_REF}^{commit}")"
+          if [[ "$tag_commit" != "$GITHUB_SHA" ]]; then
+            echo "The triggering ref does not resolve to GITHUB_SHA." >&2
+            exit 1
+          fi
+
+          if [[ "$GITHUB_REF" == refs/tags/v* ]]; then
+            tag="$GITHUB_REF_NAME"
+            if [[ ! "$tag" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]; then
+              echo "Stable tags must use vMAJOR.MINOR.PATCH." >&2
+              exit 1
+            fi
+            if [[ "${tag#v}" != "$version" ]]; then
+              echo "Stable tag $tag does not match Cargo.toml version $version." >&2
+              exit 1
+            fi
+            heading="## [$version]"
+            channel=stable
+          else
+            latest_main="$(gh api "repos/${GITHUB_REPOSITORY}/commits/main" --jq .sha)"
+            if [[ "$latest_main" != "$GITHUB_SHA" ]]; then
+              echo "Skipping obsolete main build; a newer commit is now on main."
+              exit 0
+            fi
+            tag=rolling
+            heading="## Unreleased"
+            channel=rolling
+          fi
+
+          awk -v heading="$heading" '
+            $0 == heading { found=1; next }
+            found && /^## / { exit }
+            found { print }
+            END { if (!found) exit 1 }
+          ' CHANGELOG.md > release-notes-changes.md
+          if ! grep -q '[^[:space:]]' release-notes-changes.md; then
+            echo "No user-facing release notes found under $heading in CHANGELOG.md." >&2
+            exit 1
+          fi
+
+          (
+            cd release
+            sha256sum sportui-* > SHA256SUMS.txt
+            sha256sum --check SHA256SUMS.txt
+          )
+
+          if [[ "$channel" == rolling ]]; then
+            {
+              echo "## SportUI rolling preview"
+              echo
+              echo "Built from commit \`$GITHUB_SHA\` on \`main\`. This prerelease is for testers and may change at any time."
+              echo
+              cat release-notes-changes.md
+            } > release-notes.md
+          else
+            {
+              echo "## SportUI $tag"
+              echo
+              cat release-notes-changes.md
+            } > release-notes.md
+          fi
+
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          echo "channel=$channel" >> "$GITHUB_OUTPUT"
+
+      - name: Publish rolling prerelease
+        if: steps.release.outputs.channel == 'rolling'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          git push --force origin "${GITHUB_SHA}:refs/tags/rolling"
+          if gh release view rolling >/dev/null 2>&1; then
+            gh release edit rolling \
+              --target "$GITHUB_SHA" \
+              --title "SportUI rolling preview" \
+              --notes-file release-notes.md \
+              --prerelease \
+              --latest=false
+            gh release upload rolling release/* --clobber
+          else
+            gh release create rolling release/* \
+              --target "$GITHUB_SHA" \
+              --title "SportUI rolling preview" \
+              --notes-file release-notes.md \
+              --prerelease \
+              --latest=false
+          fi
+
+      - name: Publish stable release
+        if: steps.release.outputs.channel == 'stable'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ steps.release.outputs.tag }}
+        run: |
+          set -euo pipefail
+          gh release create "$RELEASE_TAG" release/* \
+            --verify-tag \
+            --title "SportUI $RELEASE_TAG" \
+            --notes-file release-notes.md \
+            --latest

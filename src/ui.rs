@@ -36,6 +36,7 @@ pub fn render(frame: &mut Frame<'_>, app: &App) {
         Screen::Fixtures => render_fixtures(frame, app, areas[1]),
         Screen::MatchCenter => render_match_center(frame, app, areas[1]),
     }
+
     render_footer(frame, app, areas[2]);
 
     match app.overlay {
@@ -43,6 +44,10 @@ pub fn render(frame: &mut Frame<'_>, app: &App) {
         Some(Overlay::Search) => render_search(frame, app, frame.area()),
         Some(Overlay::Reminder) => render_reminder(frame, app, frame.area()),
         Some(Overlay::Competitions) => render_competitions(frame, app, frame.area()),
+        Some(Overlay::Updates) => render_updates(frame, app, frame.area()),
+        Some(Overlay::Settings) => render_settings(frame, app, frame.area()),
+        Some(Overlay::Welcome) => render_welcome(frame, app, frame.area()),
+        Some(Overlay::FirstRun) => render_first_run(frame, app, frame.area()),
         None => {}
     }
 }
@@ -102,7 +107,7 @@ fn render_header(frame: &mut Frame<'_>, app: &App, area: Rect) {
 }
 
 fn render_home(frame: &mut Frame<'_>, app: &App, area: Rect) {
-    if area.height < 7 || area.width < 42 {
+    if app.preferences.compact_display || area.height < 7 || area.width < 42 {
         render_compact(frame, app, area);
         return;
     }
@@ -218,7 +223,9 @@ fn render_match_lists(frame: &mut Frame<'_>, app: &App, area: Rect) {
             .live_feed_message
             .as_deref()
             .or(app.provider_message.as_deref())
-            .unwrap_or("No fixtures for this date or filter.");
+            .unwrap_or(
+                "No fixtures for this date or filter. Press S for Settings or reset filters.",
+            );
         frame.render_widget(
             Paragraph::new(message)
                 .alignment(Alignment::Center)
@@ -281,9 +288,9 @@ fn render_match_lists(frame: &mut Frame<'_>, app: &App, area: Rect) {
         if upcoming.is_empty() {
             let message = if visible.is_empty() {
                 format!(
-                    "No matches for {} match {}. Press s to change status, c to change league, or / to search.",
+                    "No matches for {} with filters: {}. Press S for Settings and choose Reset filters.",
                     app.current_date,
-                    filter_label(app)
+                    active_filter_summary(app)
                 )
             } else {
                 format!(
@@ -450,6 +457,20 @@ fn filter_label(app: &App) -> String {
     format!("{competition} / {team} / {}", app.match_filter.label())
 }
 
+fn active_filter_summary(app: &App) -> String {
+    let mut filters = vec![filter_label(app)];
+    if app.preferences.live_only {
+        filters.push("live only".to_owned());
+    }
+    if app.preferences.followed_only {
+        filters.push("followed only".to_owned());
+    }
+    if !app.search_query.is_empty() {
+        filters.push(format!("search: {}", app.search_query));
+    }
+    filters.join(" · ")
+}
+
 fn render_following(frame: &mut Frame<'_>, app: &App, area: Rect) {
     let mut lines = vec![Line::from(Span::styled(
         "Following",
@@ -556,19 +577,22 @@ fn render_following(frame: &mut Frame<'_>, app: &App, area: Rect) {
 
 fn render_fixtures(frame: &mut Frame<'_>, app: &App, area: Rect) {
     if app.freshness == DataFreshness::Empty {
-        frame.render_widget(
-            Paragraph::new(
-                app.provider_message
-                    .as_deref()
-                    .unwrap_or("No fixtures for this date and competition."),
-            )
-            .style(Style::default().fg(MUTED))
-            .block(panel(format!(
-                "FIXTURES · {} · {}",
+        let message = app.provider_message.as_deref().map(str::to_owned).unwrap_or_else(|| {
+            format!(
+                "No fixtures for {} with filters: {}. Press S for Settings and choose Reset filters.",
                 app.current_date,
-                filter_label(app)
-            )))
-            .wrap(Wrap { trim: true }),
+                active_filter_summary(app)
+            )
+        });
+        frame.render_widget(
+            Paragraph::new(message)
+                .style(Style::default().fg(MUTED))
+                .block(panel(format!(
+                    "FIXTURES · {} · {}",
+                    app.current_date,
+                    filter_label(app)
+                )))
+                .wrap(Wrap { trim: true }),
             area,
         );
         return;
@@ -586,9 +610,9 @@ fn render_fixtures(frame: &mut Frame<'_>, app: &App, area: Rect) {
                 .to_owned()
         } else {
             format!(
-                "No matches for {} match {}. Press s to change status, c to change league, or / to search.",
+                "No matches for {} with filters: {}. Press S for Settings and choose Reset filters.",
                 app.current_date,
-                filter_label(app)
+                active_filter_summary(app)
             )
         };
         frame.render_widget(
@@ -746,7 +770,7 @@ fn render_match_center(frame: &mut Frame<'_>, app: &App, area: Rect) {
         );
         return;
     }
-    if area.height < 8 || area.width < 50 {
+    if app.preferences.compact_display || area.height < 8 || area.width < 50 {
         render_match_compact(frame, fixture, app, area);
         return;
     }
@@ -1023,7 +1047,7 @@ fn render_compact(frame: &mut Frame<'_>, app: &App, area: Rect) {
             format!(
                 "No fixtures match {} / {}.",
                 app.current_date,
-                filter_label(app)
+                active_filter_summary(app)
             ),
             Style::default().fg(MUTED),
         )));
@@ -1095,11 +1119,17 @@ fn render_match_compact(frame: &mut Frame<'_>, fixture: &Fixture, app: &App, are
 }
 
 fn render_footer(frame: &mut Frame<'_>, app: &App, area: Rect) {
-    let actions = match app.screen {
-        Screen::Home | Screen::Fixtures => {
-            "↑↓ Select  Enter Match  c League  s Status  l Live  o Followed  [ ] Date"
+    let actions = if area.width < 90 {
+        "S Settings · U Updates · ? Help · q Quit"
+    } else {
+        match app.screen {
+            Screen::Home | Screen::Fixtures => {
+                "↑↓ Select · Enter Match · c League · s Status · [ ] Date · S Settings · U Updates"
+            }
+            Screen::MatchCenter => {
+                "Esc Back · v Events · b Provider · m Reminder · S Settings · ? Help"
+            }
         }
-        Screen::MatchCenter => "Esc Back  v Events  b Provider  m Reminder  / Search  ? Help",
     };
     frame.render_widget(
         Paragraph::new(actions)
@@ -1129,6 +1159,9 @@ fn render_help(frame: &mut Frame<'_>, area: Rect) {
         ),
         Line::from("v Events / lineups · b Provider page · r Refresh"),
         Line::from(
+            "S Settings · U Update settings · u Check selected release channel · W What's New",
+        ),
+        Line::from(
             "No in-app video, picture/audio EQ, or upscaling; provider pages open in a browser",
         ),
         Line::from("d Demo states · ? Help · q Quit"),
@@ -1152,6 +1185,376 @@ fn render_help(frame: &mut Frame<'_>, area: Rect) {
                     .border_style(Style::default().fg(GREEN)),
             )
             .wrap(Wrap { trim: true }),
+        popup,
+    );
+}
+
+fn render_updates(frame: &mut Frame<'_>, app: &App, area: Rect) {
+    let popup = centered_rect(88, 88, area);
+    frame.render_widget(Clear, popup);
+
+    let can_self_update =
+        crate::updates::owned_install_path(&crate::updates::current_target()).is_ok();
+    let installed_channel = crate::updates::current_channel();
+    let current_version = crate::updates::current_version();
+    let last_checked = app
+        .preferences
+        .update_last_checked
+        .as_deref()
+        .and_then(|value| chrono::DateTime::parse_from_rfc3339(value).ok())
+        .map(|value| value.format("%Y-%m-%d %H:%M:%S %:z").to_string())
+        .unwrap_or_else(|| "Never".to_owned());
+    let mut lines = vec![
+        Line::from(Span::styled(
+            "UPDATES",
+            Style::default().fg(GREEN).add_modifier(Modifier::BOLD),
+        )),
+        Line::from(format!(
+            "Installed: {current_version} · {installed_channel} · {}",
+            crate::updates::current_target()
+        )),
+        Line::from(format!(
+            "Release channel: {} · Mode: {} · Check at startup: {}",
+            app.preferences.update_channel.label(),
+            app.preferences.update_mode.label(),
+            if app.preferences.update_check_on_startup {
+                "On"
+            } else {
+                "Off"
+            }
+        )),
+    ];
+    if let Some(state) = &app.update_install_state {
+        let status = match state {
+            crate::updates::InstallState::Downloading => {
+                let (received, total) = app.update_progress;
+                let progress = total
+                    .map(|total| format!(" · {}%", received.saturating_mul(100) / total.max(1)))
+                    .unwrap_or_default();
+                format!("Downloading: {received} bytes{progress}")
+            }
+            crate::updates::InstallState::Verification => {
+                "Verifying checksum and executable format…".to_owned()
+            }
+            crate::updates::InstallState::RestartRequired => {
+                "Verified and staged. Restart to finish installation.".to_owned()
+            }
+            crate::updates::InstallState::Failed(message) => format!("Update failed: {message}"),
+            crate::updates::InstallState::Cancelled => {
+                "Download cancelled; current app is unchanged.".to_owned()
+            }
+        };
+        lines.push(Line::from(Span::styled(status, Style::default().fg(AMBER))));
+    }
+    lines.push(Line::from(format!(
+        "Last check: {}{}",
+        last_checked,
+        if app.update_check_pending {
+            " · checking in background…"
+        } else {
+            ""
+        }
+    )));
+    lines.push(Line::from(match app.update_install_state.as_ref() {
+        Some(crate::updates::InstallState::RestartRequired) => {
+            "[r] Restart to finish · [x] Skip this version"
+        }
+        Some(
+            crate::updates::InstallState::Downloading | crate::updates::InstallState::Verification,
+        ) => "[Esc] Cancel before install · [x] Skip this version",
+        Some(crate::updates::InstallState::Failed(_))
+        | Some(crate::updates::InstallState::Cancelled) => {
+            "[Enter] Retry · [x] Skip version · [Esc] Close"
+        }
+        _ if app.update_available.is_some() && can_self_update => {
+            "[Enter] Confirm download · [x] Skip version · [Esc] Later"
+        }
+        _ if app.update_available.is_some() => {
+            "Update using the original method · [x] Skip version"
+        }
+        _ => "[Esc] Close",
+    }));
+    if let Some(error) = &app.preferences.update_last_error {
+        lines.push(Line::from(Span::styled(
+            format!("Check error: {error}"),
+            Style::default().fg(RED),
+        )));
+    }
+    if let Some(available) = &app.update_available {
+        let commit = available
+            .commit
+            .as_deref()
+            .map(|value| format!(" · commit {}", &value[..value.len().min(12)]))
+            .unwrap_or_default();
+        lines.push(Line::from(Span::styled(
+            format!(
+                "Update available: {} · {}{commit}",
+                available.version,
+                available.channel.label()
+            ),
+            Style::default().fg(AMBER).add_modifier(Modifier::BOLD),
+        )));
+    } else if app.preferences.skipped_update_channel == Some(app.preferences.update_channel)
+        && let Some(version) = app.preferences.skipped_update_version.as_deref()
+    {
+        lines.push(Line::from(Span::styled(
+            format!("Skipped version: {version} · only this release is suppressed."),
+            Style::default().fg(MUTED),
+        )));
+    } else if !app.update_check_pending && app.preferences.update_last_checked.is_some() {
+        lines.push(Line::from(Span::styled(
+            "No newer release found on the selected channel.",
+            Style::default().fg(MUTED),
+        )));
+    }
+    if let Some(available) = &app.update_available {
+        lines.push(Line::from(
+            "Source and package-manager installs use their normal update method.",
+        ));
+        if let Some(notes) = available
+            .notes
+            .as_deref()
+            .filter(|notes| !notes.trim().is_empty())
+        {
+            lines.push(Line::from(Span::styled(
+                "What's New",
+                Style::default().fg(FIELD),
+            )));
+            lines.extend(
+                notes
+                    .lines()
+                    .take(5)
+                    .map(|note| Line::from(format!("• {}", note.trim().trim_start_matches("- ")))),
+            );
+        }
+    }
+    lines.extend([
+        Line::from(""),
+        Line::from("[c] Channel · [m] Mode · [s] Startup checks · [u] Check now"),
+        Line::from("Rolling builds are never installed automatically."),
+    ]);
+
+    frame.render_widget(
+        Paragraph::new(Text::from(lines))
+            .block(panel("VERSION & RELEASE DISCOVERY"))
+            .wrap(Wrap { trim: true }),
+        popup,
+    );
+}
+
+fn render_settings(frame: &mut Frame<'_>, app: &App, area: Rect) {
+    let popup = centered_rect(96, 92, area);
+    frame.render_widget(Clear, popup);
+    let matches = app.settings_matches();
+    let setting_names = [
+        "Provider setup and status",
+        "Update channel and status",
+        "Default competition",
+        "Default date",
+        "Status filter",
+        "Team filter",
+        "Timezone",
+        "Display density",
+        "Reset filters",
+        "First-run checklist",
+    ];
+    let values = [
+        format!("{} · cache {}", app.data_source, app.freshness.label()),
+        format!(
+            "{} · {}",
+            app.preferences.update_channel.label(),
+            app.preferences.update_mode.label()
+        ),
+        app.competition_filter
+            .and_then(|id| app.competitions.iter().find(|item| item.id == id))
+            .map(|item| item.name.clone())
+            .unwrap_or_else(|| "All competitions".to_owned()),
+        app.current_date.to_string(),
+        app.match_filter.label().to_owned(),
+        app.team_filter
+            .and_then(|id| {
+                app.fixtures.iter().find_map(|fixture| {
+                    if fixture.home.id == id {
+                        Some(fixture.home.name.clone())
+                    } else if fixture.away.id == id {
+                        Some(fixture.away.name.clone())
+                    } else {
+                        None
+                    }
+                })
+            })
+            .unwrap_or_else(|| "All teams".to_owned()),
+        format!("{:?}", app.preferences.timezone),
+        if app.preferences.compact_display {
+            "Compact"
+        } else {
+            "Comfortable"
+        }
+        .to_owned(),
+        "Clear competition/team/status/live/followed/search filters".to_owned(),
+        if app.preferences.setup_dismissed {
+            "Complete"
+        } else {
+            "Review setup checklist"
+        }
+        .to_owned(),
+    ];
+    let active = matches.get(app.settings_index).copied();
+    let provider_setup = format!(
+        "Provider: {}\nFOOTBALL_DATA_TOKEN: {}\nAPI_FOOTBALL_KEY: {}\nCache: {}\n\nKeys are read from your environment and never shown or stored here. Run sportui --diagnose only when you choose; it may use provider quota.",
+        app.data_source,
+        if std::env::var_os("FOOTBALL_DATA_TOKEN").is_some() {
+            "configured"
+        } else {
+            "not configured"
+        },
+        if std::env::var_os("API_FOOTBALL_KEY").is_some() {
+            "configured"
+        } else {
+            "not configured"
+        },
+        app.freshness.label()
+    );
+    let description = match active {
+        Some(0) => provider_setup,
+        Some(1) => format!(
+            "Installed {} · {} · {}\nSelected channel: {}. Updates are offered only for installer-managed release binaries.",
+            crate::updates::current_version(),
+            crate::updates::current_channel(),
+            crate::updates::current_target(),
+            app.preferences.update_channel.label()
+        ),
+        Some(2) => "Choose a competition from the provider catalog. This selection is saved as the next launch default.".to_owned(),
+        Some(3) => "The selected fixture date is saved. Enter resets to today; use [ and ] on the match list to change the date.".to_owned(),
+        Some(4) => "Cycle All, Live, Scheduled, Finished, and Other. The current status filter is saved between launches.".to_owned(),
+        Some(5) => "Cycle the team filter from the teams available in this fixture set. The selection is saved.".to_owned(),
+        Some(6) => "Choose local or UTC kickoff display. UTC date selection remains unchanged.".to_owned(),
+        Some(7) => "Compact reduces the match view for small terminals; Comfortable uses the full layout when space allows.".to_owned(),
+        Some(8) => "Reset competition, team, status, live-only, followed-only, and search filters; keep favorites and reminders.".to_owned(),
+        Some(9) => "Provider selection, credentials, cache freshness, global-live setup, and help are available here. Secrets remain outside SportUI.".to_owned(),
+        _ => "No settings match this search. Clear the query with Backspace.".to_owned(),
+    };
+
+    let inner = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([
+            Constraint::Length(3),
+            Constraint::Min(0),
+            Constraint::Length(2),
+        ])
+        .split(popup);
+    frame.render_widget(
+        Paragraph::new(format!("Search settings: {}", app.settings_query))
+            .block(panel("SETTINGS · type to search · Esc close")),
+        inner[0],
+    );
+    if popup.width >= 70 {
+        let columns = Layout::default()
+            .direction(Direction::Horizontal)
+            .constraints([Constraint::Percentage(45), Constraint::Percentage(55)])
+            .split(inner[1]);
+        let items = matches
+            .iter()
+            .map(|index| ListItem::new(format!("{} · {}", setting_names[*index], values[*index])))
+            .collect::<Vec<_>>();
+        let mut state = ListState::default();
+        if !matches.is_empty() {
+            state.select(Some(app.settings_index));
+        }
+        frame.render_stateful_widget(
+            List::new(items)
+                .highlight_style(Style::default().fg(GREEN).add_modifier(Modifier::BOLD))
+                .highlight_symbol("› ")
+                .block(panel("MATCHDAY PREFERENCES")),
+            columns[0],
+            &mut state,
+        );
+        frame.render_widget(
+            Paragraph::new(description)
+                .wrap(Wrap { trim: true })
+                .block(panel("INSPECTOR")),
+            columns[1],
+        );
+    } else {
+        let selected = active
+            .map(|index| format!("{}: {}", setting_names[index], values[index]))
+            .unwrap_or_else(|| "No matching settings".to_owned());
+        frame.render_widget(
+            Paragraph::new(format!("{selected}\n\n{description}"))
+                .wrap(Wrap { trim: true })
+                .block(panel("SETTINGS · ↑↓ select · Enter change")),
+            inner[1],
+        );
+    }
+    frame.render_widget(
+        Paragraph::new(
+            "Enter change · ↑/↓ navigate · Reset filters is a setting · U updates · ? help",
+        ),
+        inner[2],
+    );
+}
+
+fn render_welcome(frame: &mut Frame<'_>, app: &App, area: Rect) {
+    let popup = centered_rect(84, 74, area);
+    frame.render_widget(Clear, popup);
+    let notes = app
+        .preferences
+        .latest_release_notes
+        .as_deref()
+        .unwrap_or("SportUI was updated. Release notes are not available.");
+    frame.render_widget(
+        Paragraph::new(Text::from(vec![
+            Line::from(Span::styled(
+                "SPORTUI · WHAT'S NEW",
+                Style::default().fg(GREEN).add_modifier(Modifier::BOLD),
+            )),
+            Line::from(""),
+            Line::from(notes),
+            Line::from(""),
+            Line::from("Press any key to continue. Press W later to review these notes."),
+        ]))
+        .wrap(Wrap { trim: true })
+        .block(panel("POST-UPDATE WELCOME")),
+        popup,
+    );
+}
+
+fn render_first_run(frame: &mut Frame<'_>, app: &App, area: Rect) {
+    let popup = centered_rect(88, 88, area);
+    frame.render_widget(Clear, popup);
+    let football_data = std::env::var_os("FOOTBALL_DATA_TOKEN").is_some();
+    let live_key = std::env::var_os("API_FOOTBALL_KEY").is_some();
+    let text = Text::from(vec![
+        Line::from(Span::styled(
+            "FIRST-RUN CHECKLIST",
+            Style::default().fg(GREEN).add_modifier(Modifier::BOLD),
+        )),
+        Line::from("Credentials are never shown or stored."),
+        Line::from(format!("Schedule provider: {}", app.data_source)),
+        Line::from(format!(
+            "Provider credentials: {}",
+            if football_data {
+                "football-data.org token configured"
+            } else {
+                "OpenLigaDB works without a token"
+            }
+        )),
+        Line::from(format!("Fixture cache: {}", app.freshness.label())),
+        Line::from(format!(
+            "Account-wide live feed: {}",
+            if live_key {
+                "API-Football key configured"
+            } else {
+                "optional; set API_FOOTBALL_KEY to enable"
+            }
+        )),
+        Line::from("?: Help · S: Settings · --diagnose: on demand"),
+        Line::from("Any key continues."),
+    ]);
+    frame.render_widget(
+        Paragraph::new(text)
+            .wrap(Wrap { trim: true })
+            .block(panel("WELCOME TO SPORTUI")),
         popup,
     );
 }
@@ -1292,22 +1695,17 @@ fn panel(title: impl Into<String>) -> Block<'static> {
 }
 
 fn centered_rect(percent_x: u16, percent_y: u16, area: Rect) -> Rect {
-    let vertical = Layout::default()
-        .direction(Direction::Vertical)
-        .constraints([
-            Constraint::Percentage((100 - percent_y) / 2),
-            Constraint::Percentage(percent_y),
-            Constraint::Percentage((100 - percent_y) / 2),
-        ])
-        .split(area);
-    Layout::default()
-        .direction(Direction::Horizontal)
-        .constraints([
-            Constraint::Percentage((100 - percent_x) / 2),
-            Constraint::Percentage(percent_x),
-            Constraint::Percentage((100 - percent_x) / 2),
-        ])
-        .split(vertical[1])[1]
+    if area.width == 0 || area.height == 0 {
+        return area;
+    }
+    let width = (area.width * percent_x / 100).clamp(1, area.width);
+    let height = (area.height * percent_y / 100).clamp(1, area.height);
+    Rect::new(
+        area.x + (area.width - width) / 2,
+        area.y + (area.height - height) / 2,
+        width,
+        height,
+    )
 }
 
 #[cfg(test)]
@@ -1316,7 +1714,11 @@ mod tests {
     use ratatui::{Terminal, backend::TestBackend};
 
     fn render_text(app: &App) -> String {
-        let mut terminal = Terminal::new(TestBackend::new(120, 40)).expect("test terminal");
+        render_at(app, 120, 40)
+    }
+
+    fn render_at(app: &App, width: u16, height: u16) -> String {
+        let mut terminal = Terminal::new(TestBackend::new(width, height)).expect("test terminal");
         terminal
             .draw(|frame| render(frame, app))
             .expect("render UI");
@@ -1340,8 +1742,45 @@ mod tests {
 
         let text = render_text(&app);
         assert!(text.contains("Finished"));
-        assert!(text.contains("Press s"));
+        assert!(text.contains("Reset filters"));
         assert!(text.contains("Set API_FOOTBALL_KEY"));
+    }
+
+    #[test]
+    fn searchable_settings_and_update_dialogs_render_in_small_terminals() {
+        let mut settings = App::default();
+        settings.overlay = Some(Overlay::Settings);
+        let text = render_at(&settings, 32, 10);
+        assert!(text.contains("SETTINGS"));
+
+        let mut updates = App::default();
+        updates.overlay = Some(Overlay::Updates);
+        updates.update_available = Some(crate::updates::AvailableUpdate {
+            version: "0.2.0".to_owned(),
+            channel: crate::storage::UpdateChannel::Stable,
+            commit: None,
+            notes: Some("Short release note".to_owned()),
+        });
+        updates.update_install_state = Some(crate::updates::InstallState::RestartRequired);
+        let text = render_at(&updates, 40, 12);
+        assert!(text.contains("Verified"));
+
+        let mut first_run = App::default();
+        first_run.overlay = Some(Overlay::FirstRun);
+        let text = render_at(&first_run, 48, 14);
+        assert!(text.contains("FIRST-RUN CHECKLIST"));
+        assert!(text.contains("Credentials are never shown"));
+    }
+
+    #[test]
+    fn settings_inspector_redacts_provider_secret_values() {
+        let mut app = App::default();
+        app.overlay = Some(Overlay::Settings);
+        app.settings_query = "provider".to_owned();
+        let text = render_text(&app);
+        assert!(text.contains("not configured") || text.contains("configured"));
+        assert!(!text.contains("your-token"));
+        assert!(text.contains("never shown"));
     }
 
     #[test]
