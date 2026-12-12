@@ -20,9 +20,10 @@ three native build jobs pass. Before creating a stable tag:
    have passed. Native executable smoke tests run before artifact upload;
    checksum-verified installer smoke tests run after publication.
 
-The first rolling release is now published, but no previous stable release
-exists. Exercise the rolling-to-rolling update on each supported platform
-before tagging the first stable release.
+The first rolling release is published and its native install smoke tests
+passed, but there is no previous stable release. Exercise the rolling-to-
+rolling in-app update on each supported platform before tagging the first
+stable release.
 
 ## Stable release
 
